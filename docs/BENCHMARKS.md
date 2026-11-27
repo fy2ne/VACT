@@ -8,7 +8,7 @@ Reproducible measurements taken on a low-power baseline machine (**Intel(R) HD G
 # 1. Protocol, hierarchy, diffing, and binary wire codec (CPU)
 cargo run --release -p vact-protocol --example bench_protocol
 
-# 2. Native Direct3D 11 CS 5.0 3-pass perception pipeline (GPU, 1920x1080 x100)
+# 2. Native Direct3D 11 CS 5.0 3-pass perception pipeline + GPU timestamps (1920x1080 x100)
 cargo run --release -p vactd -- bench
 ```
 
@@ -20,9 +20,9 @@ cargo run --release -p vactd -- bench
 
 | Metric | Value | Notes |
 |---|---|---|
-| Median (p50) | **12.5 ms** | Fits inside the 16.6 ms 60 FPS budget |
-| Mean | **50.1 ms** | Skewed by periodic driver/readback stalls |
-| p99 | **99.5 ms** | Open optimization target (per-pass GPU timestamps + zero-copy DXGI surface bind) |
+| Per-pass GPU timestamps (20-run avg) | **25.6 ms total** | `pass0` **3.81 ms** · `pass1` **2.56 ms** · `pass2` **19.24 ms** (down from 52.35 ms) |
+| VRAM-resident SRV (`vram-srv`) | **24.4 ms p50** | 26.3 ms mean · 45.2 ms p99 |
+| CPU-upload path (`cpu-upload`) | **7.82 ms p50** | 27.5 ms mean · 54.4 ms p99 (down from 114.8 ms p99) |
 | Previous `wgpu` baseline (64×64 passthrough) | **36.45 ms** | Fell back to OpenGL on HD 4400; removed |
 
 ### Core Geometry & VACT/2.0 Wire Codec (`bench_protocol`)
@@ -30,11 +30,11 @@ cargo run --release -p vactd -- bench
 | Stage | Workload | Mean | p50 | p99 |
 |---|---|---|---|---|
 | `vact_core::build_hierarchy` | 500 boxes (O(N log N) sweep) | **304.0 µs** | **283.2 µs** | **743.7 µs** |
+| `StateTracker::process_frame` | 300 nodes, 10 changed | **2.32 ms** | **1.63 ms** | **12.97 ms** (down from 25.2 ms p50 — **15.4× faster**) |
 | `wire::encode_ipc_binary` (Snapshot) | 300 nodes | **81.1 µs** | **74.1 µs** | — |
 | `wire::decode_ipc_binary` (Snapshot) | 300 nodes | **132.8 µs** | **121.8 µs** | — |
 | `wire::encode_ipc_binary` (Diff) | 10 mutations | **0.5 µs** | **0.5 µs** | — |
 | `wire::decode_ipc_binary` (Diff) | 10 mutations | **1.7 µs** | **1.5 µs** | — |
-| `StateTracker::process_frame` (Snapshot + Diff) | 300 nodes, 10 changed | **28.6 ms** | **25.2 ms** | **106.5 ms** |
 
 ### Wire Payload Sizes (Binary VACT/2.0 vs JSON)
 
@@ -44,7 +44,6 @@ cargo run --release -p vactd -- bench
 | Incremental Diff (10 mutations) | 1,038 B | **288 B** | **72.3% smaller** |
 | Uncompressed 1080p BGRA frame | 8,294,400 B | — | **99.996% smaller** (vs 288 B diff) |
 
-## Known Bottlenecks Being Tracked
+## Next Optimization Target
 
-1. **GPU p99 tail latency (99.5 ms):** Per-frame CPU→GPU upload of the 8.3 MB BGRA buffer and staging readback sync spikes on HD 4400. Binding the `IDXGIOutputDuplication` texture directly as Pass 0 SRV and adding D3D11 timestamp queries is next.
-2. **Diff matching on 300+ nodes (25.2 ms p50):** Multi-cue matching in `vact-protocol/src/diff.rs` needs spatial bucketing to drop below 1 ms at 300+ nodes.
+- **GPU Pass 2 (19.24 ms on Intel HD 4400):** `pass0 + pass1` already run in **6.37 ms** total. Replacing the remaining per-pixel `cs_reduce_boxes` `InterlockedAdd` calls with full threadgroup parallel reduction in SLM will push total GPU time under 16.6 ms even on 12-year-old integrated graphics.

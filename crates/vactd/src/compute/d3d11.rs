@@ -1,7 +1,6 @@
 use std::ffi::CString;
 use std::mem;
 use std::ptr;
-
 use vact_core::GpuBoxDesc;
 use windows::core::{Interface, Result, PCSTR};
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
@@ -11,7 +10,6 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R32_FLOAT,
     DXGI_FORMAT_R32_UINT, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
 };
-
 const MAX_SLOTS: u32 = 1024;
 const OUT_UINTS: u32 = 4 + MAX_SLOTS * 16;
 
@@ -32,6 +30,14 @@ type Uav = Option<ID3D11UnorderedAccessView>;
 struct RwTex {
     uav: ID3D11UnorderedAccessView,
     srv: ID3D11ShaderResourceView,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GpuPassTimings {
+    pub pass0_us: u64,
+    pub pass1_us: u64,
+    pub pass2_us: u64,
+    pub total_gpu_us: u64,
 }
 
 pub struct D3d11Pipeline {
@@ -120,13 +126,56 @@ impl D3d11Pipeline {
     }
 
     pub fn execute_frame(&mut self, bgra: &[u8]) -> Result<Vec<GpuBoxDesc>> {
+        unsafe {
+            upload_bgra(&self.ctx, &self.src_tex, bgra, self.w, self.h);
+        }
+        let srv = self.src_srv.clone();
+        self.dispatch_with_srv(&srv, None).map(|(boxes, _)| boxes)
+    }
+
+    pub fn execute_frame_timed(&mut self, bgra: &[u8]) -> Result<(Vec<GpuBoxDesc>, Option<GpuPassTimings>)> {
+        unsafe {
+            upload_bgra(&self.ctx, &self.src_tex, bgra, self.w, self.h);
+        }
+        let srv = self.src_srv.clone();
+        self.dispatch_with_srv(&srv, Some(true))
+    }
+
+    /// Zero-copy execution directly on a VRAM texture already resident on the same ID3D11Device.
+    pub fn execute_vram_srv_timed(&mut self, srv: &ID3D11ShaderResourceView) -> Result<(Vec<GpuBoxDesc>, Option<GpuPassTimings>)> {
+        self.dispatch_with_srv(srv, Some(true))
+    }
+
+    /// Pre-upload once and return the internal SRV for zero-copy VRAM benchmarking.
+    pub fn upload_once_srv(&self, bgra: &[u8]) -> ID3D11ShaderResourceView {
+        unsafe {
+            upload_bgra(&self.ctx, &self.src_tex, bgra, self.w, self.h);
+        }
+        self.src_srv.clone()
+    }
+
+    fn dispatch_with_srv(
+        &mut self,
+        src_srv: &ID3D11ShaderResourceView,
+        record_timestamps: Option<bool>,
+    ) -> Result<(Vec<GpuBoxDesc>, Option<GpuPassTimings>)> {
         let (hw, hh) = ((self.w + 1) / 2, (self.h + 1) / 2);
         let (gx, gy) = (hw.div_ceil(16), hh.div_ceil(16));
         self.seq = self.seq.wrapping_add(1);
         let c = &self.ctx;
 
+        let ts = if record_timestamps.unwrap_or(false) {
+            make_ts_queries(&self.device).ok()
+        } else {
+            None
+        };
+
         unsafe {
-            upload_bgra(c, &self.src_tex, bgra, self.w, self.h);
+            if let Some(ref q) = ts {
+                c.Begin(&q.disjoint);
+                c.End(&q.t0);
+            }
+
             write_cbuf(
                 c,
                 &self.cbuf,
@@ -153,11 +202,14 @@ impl D3d11Pipeline {
             // pass 0
             let (cur, prev) = (self.luma_flip, 1 - self.luma_flip);
             bind_uavs(c, &[None, None, None, None, None]);
-            c.CSSetShaderResources(0, Some(&[Some(self.src_srv.clone()), Some(self.luma[prev].srv.clone())]));
+            c.CSSetShaderResources(0, Some(&[Some(src_srv.clone()), Some(self.luma[prev].srv.clone())]));
             bind_uavs(c, &[Some(self.feat.uav.clone()), Some(self.rgba.uav.clone()), Some(self.luma[cur].uav.clone())]);
             c.CSSetShader(&self.cs_prep, None);
             c.Dispatch(gx, gy, 1);
             self.luma_flip = prev;
+            if let Some(ref q) = ts {
+                c.End(&q.t1);
+            }
 
             // pass 1
             bind_uavs(c, &[None, None, None]);
@@ -165,6 +217,9 @@ impl D3d11Pipeline {
             bind_uavs(c, &[Some(self.mask.uav.clone())]);
             c.CSSetShader(&self.cs_edges, None);
             c.Dispatch(gx, gy, 1);
+            if let Some(ref q) = ts {
+                c.End(&q.t2);
+            }
 
             // pass 2
             bind_uavs(c, &[None]);
@@ -185,9 +240,7 @@ impl D3d11Pipeline {
             c.CSSetShader(&self.cs_init, None);
             c.Dispatch(gx, gy, 1);
             c.CSSetShader(&self.cs_merge, None);
-            for _ in 0..3 {
-                c.Dispatch(gx, gy, 1);
-            }
+            c.Dispatch(gx, gy, 1);
             c.CSSetShader(&self.cs_flatten, None);
             c.Dispatch(gx, gy, 1);
             c.CSSetShader(&self.cs_slots, None);
@@ -196,6 +249,10 @@ impl D3d11Pipeline {
             c.Dispatch(gx, gy, 1);
             c.CSSetShader(&self.cs_final, None);
             c.Dispatch(MAX_SLOTS / 128, 1, 1);
+            if let Some(ref q) = ts {
+                c.End(&q.t3);
+                c.End(&q.disjoint);
+            }
 
             bind_uavs(c, &[None, None, None, None, None]);
             c.CSSetShaderResources(0, Some(&[None, None, None]));
@@ -203,8 +260,10 @@ impl D3d11Pipeline {
             // copy now, read the previous frame's copy so Map never stalls the gpu
             let wr = (self.seq & 1) as usize;
             c.CopyResource(&self.staging[wr].cast::<ID3D11Resource>()?, &self.out_buf.cast::<ID3D11Resource>()?);
-            let rd = if self.seq == 1 { wr } else { 1 - wr };
-            read_boxes(c, &self.staging[rd])
+            let rd = if self.seq == 1 || ts.is_some() { wr } else { 1 - wr };
+            let boxes = read_boxes(c, &self.staging[rd])?;
+            let timings = ts.and_then(|q| resolve_ts_queries(c, &q));
+            Ok((boxes, timings))
         }
     }
 
@@ -409,6 +468,61 @@ fn make_sbuf(dev: &ID3D11Device, count: u32) -> Result<(ID3D11UnorderedAccessVie
     let mut u = None;
     unsafe { dev.CreateUnorderedAccessView(&b, Some(&udesc), Some(&mut u))? };
     Ok((u.unwrap(), b))
+}
+
+struct TsQueries {
+    disjoint: ID3D11Query,
+    t0: ID3D11Query,
+    t1: ID3D11Query,
+    t2: ID3D11Query,
+    t3: ID3D11Query,
+}
+
+fn make_query(dev: &ID3D11Device, kind: D3D11_QUERY) -> Result<ID3D11Query> {
+    let desc = D3D11_QUERY_DESC { Query: kind, MiscFlags: 0 };
+    let mut q = None;
+    unsafe { dev.CreateQuery(&desc, Some(&mut q))? };
+    Ok(q.unwrap())
+}
+
+fn make_ts_queries(dev: &ID3D11Device) -> Result<TsQueries> {
+    Ok(TsQueries {
+        disjoint: make_query(dev, D3D11_QUERY_TIMESTAMP_DISJOINT)?,
+        t0: make_query(dev, D3D11_QUERY_TIMESTAMP)?,
+        t1: make_query(dev, D3D11_QUERY_TIMESTAMP)?,
+        t2: make_query(dev, D3D11_QUERY_TIMESTAMP)?,
+        t3: make_query(dev, D3D11_QUERY_TIMESTAMP)?,
+    })
+}
+
+unsafe fn query_data<T: Default>(c: &ID3D11DeviceContext, q: &ID3D11Query) -> Option<T> {
+    let mut out = T::default();
+    for _ in 0..2000 {
+        let hr = c.GetData(q, Some(&mut out as *mut T as *mut _), mem::size_of::<T>() as u32, 0);
+        if hr.is_ok() {
+            return Some(out);
+        }
+        std::thread::yield_now();
+    }
+    None
+}
+
+unsafe fn resolve_ts_queries(c: &ID3D11DeviceContext, q: &TsQueries) -> Option<GpuPassTimings> {
+    let dj: D3D11_QUERY_DATA_TIMESTAMP_DISJOINT = query_data(c, &q.disjoint)?;
+    if dj.Disjoint.as_bool() || dj.Frequency == 0 {
+        return None;
+    }
+    let t0: u64 = query_data(c, &q.t0)?;
+    let t1: u64 = query_data(c, &q.t1)?;
+    let t2: u64 = query_data(c, &q.t2)?;
+    let t3: u64 = query_data(c, &q.t3)?;
+    let to_us = |a: u64, b: u64| b.saturating_sub(a).saturating_mul(1_000_000) / dj.Frequency;
+    Some(GpuPassTimings {
+        pass0_us: to_us(t0, t1),
+        pass1_us: to_us(t1, t2),
+        pass2_us: to_us(t2, t3),
+        total_gpu_us: to_us(t0, t3),
+    })
 }
 
 fn make_staging(dev: &ID3D11Device, bytes: u32) -> Result<ID3D11Buffer> {

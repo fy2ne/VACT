@@ -443,6 +443,21 @@ fn parse_phash_hex(s: &Option<String>) -> Option<u64> {
     s.as_deref().and_then(|h| u64::from_str_radix(h.trim(), 16).ok())
 }
 
+fn label_similarity_lower(al: &str, bl: &str) -> f32 {
+    if al.is_empty() || bl.is_empty() {
+        return 0.0;
+    }
+    if al == bl {
+        return 1.0;
+    }
+    if al.contains(bl) || bl.contains(al) {
+        let min_len = al.len().min(bl.len()) as f32;
+        let max_len = al.len().max(bl.len()) as f32;
+        return 0.75 * (min_len / max_len);
+    }
+    0.0
+}
+
 fn label_similarity(a: &str, b: &str) -> f32 {
     let a = a.trim();
     let b = b.trim();
@@ -457,12 +472,7 @@ fn label_similarity(a: &str, b: &str) -> f32 {
     if al == bl {
         return 0.95;
     }
-    if al.contains(&bl) || bl.contains(&al) {
-        let min_len = al.len().min(bl.len()) as f32;
-        let max_len = al.len().max(bl.len()) as f32;
-        return 0.75 * (min_len / max_len);
-    }
-    0.0
+    label_similarity_lower(&al, &bl)
 }
 
 fn type_penalty(a: &NodeType, b: &NodeType) -> f32 {
@@ -521,40 +531,111 @@ fn composite_score(prev: &SceneNode, curr: &SceneNode, shift: (i32, i32)) -> f32
     (raw - type_penalty(&prev.node_type, &curr.node_type)).max(0.0)
 }
 
+struct MatchCue {
+    bounds: [i32; 4],
+    node_type: NodeType,
+    phash: Option<u64>,
+    label_lower: String,
+}
+
+impl MatchCue {
+    fn from_node(n: &SceneNode) -> Self {
+        Self {
+            bounds: n.bounds,
+            node_type: n.node_type.clone(),
+            phash: parse_phash_hex(&n.phash),
+            label_lower: n
+                .label
+                .as_deref()
+                .map(|s| s.trim().to_lowercase())
+                .unwrap_or_default(),
+        }
+    }
+}
+
+fn composite_score_cues(prev: &MatchCue, curr: &MatchCue, shift: (i32, i32), threshold: f32) -> f32 {
+    let base_iou = iou(prev.bounds, curr.bounds);
+    let best_iou = if shift == (0, 0) {
+        base_iou
+    } else {
+        let shifted = [
+            prev.bounds[0] + shift.0,
+            prev.bounds[1] + shift.1,
+            prev.bounds[2] + shift.0,
+            prev.bounds[3] + shift.1,
+        ];
+        base_iou.max(iou(shifted, curr.bounds))
+    };
+
+    // Upper bound even if both phash and label match 100% is (0.60*best_iou + 0.50) / 1.10.
+    // Skip string/hash work when geometry alone makes threshold unreachable.
+    let pen = type_penalty(&prev.node_type, &curr.node_type);
+    if (0.60 * best_iou + 0.50) / 1.10 - pen < threshold {
+        return 0.0;
+    }
+
+    let mut weighted_sum = 0.60 * best_iou;
+    let mut weight_total = 0.60f32;
+
+    if let (Some(h1), Some(h2)) = (prev.phash, curr.phash) {
+        let sim = 1.0 - (hamming_distance(h1, h2) as f32 / 64.0);
+        weighted_sum += 0.25 * sim;
+        weight_total += 0.25;
+    }
+
+    if !prev.label_lower.is_empty() && !curr.label_lower.is_empty() {
+        let sim = label_similarity_lower(&prev.label_lower, &curr.label_lower);
+        weighted_sum += 0.25 * sim;
+        weight_total += 0.25;
+    }
+
+    ((weighted_sum / weight_total) - pen).max(0.0)
+}
+
 fn estimate_median_shift(prev: &[OwnedFlatNode], curr: &[FlatNode<'_>]) -> (i32, i32) {
     let mut dxs = Vec::new();
     let mut dys = Vec::new();
+
+    // Index prev by (trimmed label, node_type) for O(1) lookup instead of O(N^2) scans.
+    let mut by_label: HashMap<(&str, NodeType), [i32; 4]> = HashMap::with_capacity(prev.len());
+    let mut prev_hashes: Vec<(u64, NodeType, [i32; 4])> = Vec::new();
+    for p in prev {
+        if p.id == 0 {
+            continue;
+        }
+        if let Some(lbl) = p.node.label.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            by_label.entry((lbl, p.node.node_type.clone())).or_insert(p.node.bounds);
+        }
+        if let Some(h) = parse_phash_hex(&p.node.phash) {
+            prev_hashes.push((h, p.node.node_type.clone(), p.node.bounds));
+        }
+    }
 
     for c in curr {
         if c.id == 0 {
             continue;
         }
-        let c_hash = parse_phash_hex(&c.node.phash);
         let c_label = c.node.label.as_deref().map(str::trim).unwrap_or("");
-        if c_hash.is_none() && c_label.is_empty() {
-            continue;
+        let matched_bounds = if !c_label.is_empty() {
+            by_label.get(&(c_label, c.node.node_type.clone())).copied()
+        } else {
+            None
         }
+        .or_else(|| {
+            let ch = parse_phash_hex(&c.node.phash)?;
+            prev_hashes
+                .iter()
+                .find(|(ph, pt, _)| *pt == c.node.node_type && hamming_distance(*ph, ch) <= 4)
+                .map(|(_, _, b)| *b)
+        });
 
-        for p in prev {
-            if p.id == 0 || p.node.node_type != c.node.node_type {
-                continue;
-            }
-            let phash_ok = match (parse_phash_hex(&p.node.phash), c_hash) {
-                (Some(h1), Some(h2)) => hamming_distance(h1, h2) <= 4,
-                _ => false,
-            };
-            let label_ok = !c_label.is_empty()
-                && p.node.label.as_deref().map(str::trim) == Some(c_label);
-
-            if phash_ok || label_ok {
-                let pcx = (p.node.bounds[0] + p.node.bounds[2]) / 2;
-                let pcy = (p.node.bounds[1] + p.node.bounds[3]) / 2;
-                let ccx = (c.node.bounds[0] + c.node.bounds[2]) / 2;
-                let ccy = (c.node.bounds[1] + c.node.bounds[3]) / 2;
-                dxs.push(ccx - pcx);
-                dys.push(ccy - pcy);
-                break;
-            }
+        if let Some(pb) = matched_bounds {
+            let pcx = (pb[0] + pb[2]) / 2;
+            let pcy = (pb[1] + pb[3]) / 2;
+            let ccx = (c.node.bounds[0] + c.node.bounds[2]) / 2;
+            let ccy = (c.node.bounds[1] + c.node.bounds[3]) / 2;
+            dxs.push(ccx - pcx);
+            dys.push(ccy - pcy);
         }
     }
 
@@ -572,30 +653,66 @@ fn match_nodes(
     threshold: f32,
     shift: (i32, i32),
 ) -> (HashMap<u32, u32>, HashSet<u32>) {
-    let mut candidates: Vec<(f32, usize, usize)> = Vec::new();
+    let mut used_curr = vec![false; curr.len()];
+    let mut used_prev = vec![false; prev.len()];
+    let mut remap = HashMap::with_capacity(curr.len());
+    let mut matched_prev_ids = HashSet::with_capacity(prev.len());
 
+    // Fast path: O(N) exact match on (bounds, node_type, label) for static desktop nodes.
+    let mut exact_prev: HashMap<([i32; 4], NodeType, Option<&str>), Vec<usize>> =
+        HashMap::with_capacity(prev.len());
+    for (pi, p) in prev.iter().enumerate() {
+        if p.id == 0 {
+            continue;
+        }
+        exact_prev
+            .entry((p.node.bounds, p.node.node_type.clone(), p.node.label.as_deref()))
+            .or_default()
+            .push(pi);
+    }
     for (ci, c) in curr.iter().enumerate() {
         if c.id == 0 {
             continue;
         }
-        for (pi, p) in prev.iter().enumerate() {
-            if p.id == 0 {
-                continue;
+        if let Some(list) = exact_prev.get_mut(&(c.node.bounds, c.node.node_type.clone(), c.node.label.as_deref())) {
+            if let Some(pi) = list.pop() {
+                used_curr[ci] = true;
+                used_prev[pi] = true;
+                remap.insert(c.id, prev[pi].id);
+                matched_prev_ids.insert(prev[pi].id);
             }
-            let score = composite_score(&p.node, c.node, shift);
+        }
+    }
+
+    let rem_curr: Vec<(usize, MatchCue)> = curr
+        .iter()
+        .enumerate()
+        .filter(|(ci, c)| c.id != 0 && !used_curr[*ci])
+        .map(|(ci, c)| (ci, MatchCue::from_node(c.node)))
+        .collect();
+    let rem_prev: Vec<(usize, MatchCue)> = prev
+        .iter()
+        .enumerate()
+        .filter(|(pi, p)| p.id != 0 && !used_prev[*pi])
+        .map(|(pi, p)| (pi, MatchCue::from_node(&p.node)))
+        .collect();
+
+    if rem_curr.is_empty() || rem_prev.is_empty() {
+        return (remap, matched_prev_ids);
+    }
+
+    let mut candidates: Vec<(f32, usize, usize)> = Vec::new();
+    for (ci, ccue) in &rem_curr {
+        for (pi, pcue) in &rem_prev {
+            let score = composite_score_cues(pcue, ccue, shift, threshold);
             if score >= threshold {
-                candidates.push((score, ci, pi));
+                candidates.push((score, *ci, *pi));
             }
         }
     }
 
     // Best-score-first greedy matching prevents weak matches from stealing strong anchors.
     candidates.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
-
-    let mut used_curr = vec![false; curr.len()];
-    let mut used_prev = vec![false; prev.len()];
-    let mut remap = HashMap::new();
-    let mut matched_prev_ids = HashSet::new();
 
     for (_score, ci, pi) in candidates {
         if used_curr[ci] || used_prev[pi] {

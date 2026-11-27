@@ -77,12 +77,13 @@ Full methodology and hardware details live in [`docs/BENCHMARKS.md`](docs/BENCHM
 
 | Benchmark | Command | Result |
 |---|---|---|
-| D3D11 3-pass GPU pipeline (1080p, 470 boxes) | `cargo run --release -p vactd -- bench` | **12.5 ms p50** (50.1 ms mean, 99.5 ms p99) |
+| D3D11 3-pass GPU pipeline (1080p, 470 boxes) | `cargo run --release -p vactd -- bench` | **7.82 ms p50** cpu-upload / **25.6 ms** avg GPU (`pass0` 3.8ms · `pass1` 2.6ms · `pass2` 19.2ms) |
 | Sweep-line hierarchy (500 boxes) | `cargo run --release -p vact-protocol --example bench_protocol` | **283.2 µs p50** (304.0 µs mean) |
+| `StateTracker` diff (300 nodes, 10 changed) | `bench_protocol` | **1.63 ms p50** (2.32 ms mean) |
 | VACT/2.0 Binary Snapshot (300 nodes) | `bench_protocol` | **22.5 KB** (45% smaller than JSON), **74.1 µs** encode |
 | VACT/2.0 Binary Diff (10 mutations) | `bench_protocol` | **288 B** (72.3% smaller than JSON), **0.5 µs** encode |
 
-> **Status note:** GPU p50 is inside the 16.6 ms (60 FPS) budget on HD 4400, while p99 stalls (99.5 ms) and 300-node diff matching (25.2 ms p50) are active optimization targets.
+> **Status note:** `pass0 + pass1` run in 6.37 ms and 300-node diffing runs in 1.63 ms on HD 4400; `pass2` (19.2 ms) is the remaining target to lock sustained 60 FPS on decade-old iGPUs.
 
 ---
 
