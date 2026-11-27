@@ -6,7 +6,7 @@ import * as path from 'path';
 import { VactClient, type SceneNode } from 'vact-sdk';
 import type { ILLMProvider } from './providers/base.js';
 import type { AgentMissionResult, StepTrace, AgentActionChoice } from './types.js';
-import { SYSTEM_PROMPT, buildUserPrompt, formatSceneForLLM } from './prompt.js';
+import { buildUserPrompt, formatSceneForNeedle } from './prompt.js';
 import { ParallelClient } from './tools/parallel.js';
 import { MissionLogger } from './logger.js';
 
@@ -81,6 +81,11 @@ export class AgentRunner {
         totalDurationMs: Date.now() - startTime,
         totalTokensUsed: 0,
       });
+      try {
+        this._client.close();
+      } catch {
+        // Never connected — nothing to release.
+      }
       throw new Error(connErr);
     }
     process.stdout.write(`\r✅ Connected to VACT Direct3D11 Vector Engine successfully!          \n`);
@@ -97,29 +102,42 @@ export class AgentRunner {
         totalDurationMs: Date.now() - startTime,
         totalTokensUsed: 0,
       });
+      try {
+        this._client.close();
+      } catch {
+        // Best-effort release of the half-open connection.
+      }
       throw new Error(hydErr);
     }
 
-    // 3. Autonomous Execution Loop
+    // 3. Autonomous Execution Loop.
+    // Wrapped in try/finally so the daemon pipe is always released and the
+    // mission log is always finished, even when a step throws mid-mission
+    // (e.g. getState() after a daemon reset, or a double provider failure).
+    let loopError: Error | null = null;
+    try {
     for (let stepNum = 1; stepNum <= this._maxSteps; stepNum++) {
       const stepStart = Date.now();
       
       // Refresh current live scene graph
       const currentGraph = this._client.getState();
-      const userPrompt = buildUserPrompt(this._mission, currentGraph, history, retrievedAssets);
-      const sceneSummary = formatSceneForLLM(currentGraph);
+      // The 121M needle engine gets a compact scene (taskbar + interactive
+      // controls, capped) — the full 40–75KB scene blows its context and
+      // produces garbage reasoning at 100s+ per turn.
+      const userPrompt = buildUserPrompt(this._mission, currentGraph, history, retrievedAssets, formatSceneForNeedle);
+      const sceneSummary = formatSceneForNeedle(currentGraph);
 
       // Ask LLM for next action
       process.stdout.write(`\n⏳ [Step ${stepNum}/${this._maxSteps}] Waiting for ${this._provider.name.toUpperCase()} (${this._provider.model}) reasoning...\r`);
       let llmRes;
       try {
-        llmRes = await this._provider.decideAction(SYSTEM_PROMPT, userPrompt);
+        llmRes = await this._provider.decideAction('', userPrompt);
       } catch (err) {
         // Log warning and retry once with a simple wait
         console.warn(`\n⚠️ Provider reasoning warning: ${(err as Error).message}. Retrying step with auto-healing...`);
         try {
           await new Promise((r) => setTimeout(r, 1500));
-          llmRes = await this._provider.decideAction(SYSTEM_PROMPT, userPrompt);
+        llmRes = await this._provider.decideAction('', userPrompt);
         } catch (retryErr) {
           const failMsg = `[LLM PROVIDER ERROR] (${this._provider.name}): ${(retryErr as Error).message}`;
           this._logger.finishMission({
@@ -205,8 +223,11 @@ export class AgentRunner {
       const vh = currentGraph.viewport.height;
       const isTaskbarNode = !!(targetNode && (targetNode.bounds[1] >= vh - 60 || targetNode.bounds[3] >= vh - 60));
 
-      const isWinKey = choice.action === 'KEY' && (choice.vk === 0x5b || choice.vk === 91);
-      const lastWasWinKey = history.length > 0 && history[history.length - 1].includes('KEY') && (history[history.length - 1].includes('5b') || history[history.length - 1].includes('91'));
+      const isWinKey = choice.action === 'KEY' && choice.vk === 91;
+      // History entries log KEY actions as `KEY vk=0x..` (see push below),
+      // which is what makes this debounce actually fire.
+      const lastEntry = history.length > 0 ? history[history.length - 1] : '';
+      const lastWasWinKey = lastEntry.includes('KEY') && lastEntry.includes('vk=0x5b');
 
       const isTaskbarClick = choice.action === 'CLICK' && isTaskbarNode;
       const lastWasSameTaskbarClick = history.length > 0 && history[history.length - 1].includes(`CLICK on Node #${targetId}`);
@@ -282,6 +303,14 @@ export class AgentRunner {
               errorMsg = `Parallel Search returned ${searchRes.results.length} asset(s): ${resultSnippets.slice(0, 150)}...`;
               break;
             }
+            default: {
+              // Providers return free-form JSON: an unknown verb must fail
+              // loudly with a useful message, never as `FAILED: undefined`.
+              route = undefined;
+              success = false;
+              errorMsg = `Unsupported action "${(choice as { action?: unknown }).action}" from provider; expected one of CLICK/TYPE/SCROLL/KEY/FOCUS/LEARN/SEARCH`;
+              break;
+            }
           }
         }
       } catch (err) {
@@ -330,33 +359,49 @@ export class AgentRunner {
           `Step ${stepNum}: Executed built-in SEARCH for "${choice.query ?? ''}" -> RETRIEVED ${retrievedAssets.length} ASSET(S). (Online search complete! Next step: Focus video editor or click Taskbar Search to launch editor, import clips, and align audio)`
         );
       } else {
+        const vkSegment = choice.action === 'KEY' ? ` vk=0x${(choice.vk ?? 0).toString(16)}` : '';
         history.push(
-          `Step ${stepNum}: Executed ${choice.action} on Node #${choice.target_id ?? 0} (${nodeInfo ?? ''}) -> ${success ? 'SUCCESS' : 'FAILED: ' + errorMsg}`
+          `Step ${stepNum}: Executed ${choice.action}${vkSegment} on Node #${choice.target_id ?? 0} (${nodeInfo ?? ''}) -> ${success ? 'SUCCESS' : 'FAILED: ' + errorMsg}`
         );
       }
 
-      // Adaptive Pacing: 1.8s inter-step breathing window so requests stay comfortably under rate limits
-      let waitMs = 1800;
-      if (choice.action === 'KEY' && (choice.vk === 13 || choice.vk === 0x0d || choice.vk === 0x5b)) {
-        waitMs = 2000;
-      } else if (isTaskbarClick) {
-        waitMs = 2200;
-      } else if (choice.action === 'SEARCH') {
-        waitMs = 1500;
+      // Reactive state barrier: wait until daemon produces a new frame post-action
+      const actionSeq = currentGraph.seq;
+      const isLaunchKey = choice.action === 'KEY' && choice.vk === 13;
+      const settleTimeout = isLaunchKey ? 3000 : 1500;
+
+      try {
+        await this._client.waitForStateChange({
+          minSeq: actionSeq + 1,
+          timeoutMs: settleTimeout,
+          predicate: isLaunchKey ? (g) => g.active_window !== currentGraph.active_window : undefined,
+        });
+      } catch {
+        const delayOverride = parseInt(process.env['VACT_STEP_DELAY_MS'] ?? '', 10);
+        const waitMs = !Number.isNaN(delayOverride) && delayOverride >= 0 ? delayOverride : 150;
+        await new Promise((r) => setTimeout(r, waitMs));
       }
-      await new Promise((r) => setTimeout(r, waitMs));
+    }
+    } catch (err) {
+      loopError = err as Error;
+    } finally {
+      try {
+        this._client.close();
+      } catch {
+        // Already closed or never connected — nothing to release.
+      }
     }
 
     const totalDurationMs = Date.now() - startTime;
 
     this._logger.finishMission({
-      completed,
-      finalMessage,
+      completed: loopError ? false : completed,
+      finalMessage: loopError ? `[AGENT LOOP ERROR] ${loopError.message}` : finalMessage,
       totalDurationMs,
       totalTokensUsed: totalTokens,
     });
 
-    this._client.close();
+    if (loopError) throw loopError;
 
     return {
       mission: this._mission,

@@ -84,6 +84,26 @@ fn test_cli_parse_bench() {
 }
 
 #[test]
+fn test_cli_parse_unknown_subcommand_errors() {
+    // A typo must never boot the capturing daemon.
+    let args = vec!["vactd".to_string(), "stauts".to_string()];
+    match parse_args(&args) {
+        Command::Error(msg) => assert!(msg.contains("stauts"), "error must name the typo"),
+        other => panic!("expected Command::Error, got {other:?}"),
+    }
+}
+
+#[test]
+fn test_cli_parse_bare_flags_still_start() {
+    // Flags without a subcommand keep the historical `vactd --overlay` behavior.
+    let args = vec!["vactd".to_string(), "--overlay".to_string()];
+    match parse_args(&args) {
+        Command::Start { overlay, .. } => assert!(overlay),
+        other => panic!("expected Command::Start, got {other:?}"),
+    }
+}
+
+#[test]
 fn test_io_bus_emergency_stop_blocks_actions() {
     let io_bus = IoBus::new();
     assert!(!io_bus.is_emergency_stopped());

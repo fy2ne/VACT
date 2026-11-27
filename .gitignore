@@ -54,7 +54,7 @@ build/
 *.log
 
 # Debug dumps & scratch files
-debug_*.png
+debug_*.*
 scratch/
 
 # Operating System & IDE

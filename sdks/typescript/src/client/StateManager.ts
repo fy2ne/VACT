@@ -194,5 +194,10 @@ function mergeNodePatch(node: SceneNode, patch: NodePatch): SceneNode {
     ...(patch.focused !== undefined ? { focused: patch.focused } : {}),
     ...(patch.interactable !== undefined ? { interactable: patch.interactable } : {}),
     ...(patch.disabled !== undefined ? { disabled: patch.disabled } : {}),
+    ...(patch.source !== undefined ? { source: patch.source } : {}),
+    ...(patch.class_name !== undefined ? { class_name: patch.class_name } : {}),
+    ...(patch.phash !== undefined ? { phash: patch.phash } : {}),
+    ...(patch.color !== undefined ? { color: patch.color } : {}),
+    ...(patch.color_hex !== undefined ? { color_hex: patch.color_hex } : {}),
   };
 }

@@ -126,6 +126,9 @@ export interface VactClientEvents {
 
   /** Fired when the client disconnects or closes. */
   disconnected: (reason: string) => void;
+
+  /** Fired whenever the current scene graph state is updated (snapshot or diff). */
+  state: (graph: SceneGraph) => void;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -261,6 +264,57 @@ export class VactClient extends EventEmitter<VactClientEvents> {
       };
 
       this.once('snapshot', onSnap);
+    });
+  }
+
+  /**
+   * Await the next settled scene graph update following an action.
+   *
+   * @param options.minSeq - Minimum sequence number expected (default: current seq + 1)
+   * @param options.timeoutMs - Maximum milliseconds to wait (default 3000)
+   * @param options.predicate - Optional condition that the new scene graph must satisfy
+   */
+  public async waitForStateChange(options?: {
+    minSeq?: number;
+    timeoutMs?: number;
+    predicate?: (graph: SceneGraph) => boolean;
+  }): Promise<SceneGraph> {
+    const timeoutMs = options?.timeoutMs ?? 3000;
+    const minSeq = options?.minSeq ?? (this._state.isHydrated ? this._state.getState().seq + 1 : 1);
+    const predicate = options?.predicate;
+
+    if (this._state.isHydrated) {
+      const current = this._state.getState();
+      if (current.seq >= minSeq && (!predicate || predicate(current))) {
+        return current;
+      }
+    }
+
+    return new Promise<SceneGraph>((resolve, reject) => {
+      let timer: NodeJS.Timeout | undefined;
+
+      const onState = (graph: SceneGraph) => {
+        if (graph.seq >= minSeq && (!predicate || predicate(graph))) {
+          cleanup();
+          resolve(graph);
+        }
+      };
+
+      const cleanup = () => {
+        if (timer) clearTimeout(timer);
+        this.off('state', onState);
+      };
+
+      timer = setTimeout(() => {
+        cleanup();
+        if (this._state.isHydrated) {
+          resolve(this._state.getState());
+        } else {
+          reject(new VactTimeoutError('waitForStateChange', timeoutMs));
+        }
+      }, timeoutMs);
+
+      this.on('state', onState);
     });
   }
 
@@ -417,6 +471,7 @@ export class VactClient extends EventEmitter<VactClientEvents> {
     const graph: SceneGraph = 'graph' in msg ? (msg as { graph: SceneGraph }).graph : (msg as unknown as SceneGraph);
     this._state.loadSnapshot(graph);
     this.emit('snapshot', graph);
+    this.emit('state', graph);
     this._pushFrame({ type: 'SNAPSHOT', graph });
   }
 
@@ -434,6 +489,7 @@ export class VactClient extends EventEmitter<VactClientEvents> {
       return;
     }
     this.emit('diff', diff);
+    this.emit('state', this._state.getState());
     this._pushFrame({ type: 'DIFF', diff });
   }
 

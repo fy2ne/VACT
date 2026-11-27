@@ -12,6 +12,7 @@ use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetWindowTextW, Win
 
 /// OS metadata provider encapsulating Win32 and UIAutomation COM clients.
 pub struct OsMetadataProvider {
+    #[allow(dead_code)]
     uia: Option<IUIAutomation>,
 }
 
@@ -34,19 +35,24 @@ impl OsMetadataProvider {
     pub fn inspect_point(&self, x: i32, y: i32) -> Option<OsElementInfo> {
         let pt = POINT { x, y };
 
-        // 1. Try UIAutomation first (richest accessibility metadata)
-        if let Some(ref uia) = self.uia {
-            if let Ok(elem) = unsafe { uia.ElementFromPoint(pt) } {
-                if let Some(info) = extract_uia_info(&elem) {
-                    if !info.is_empty() {
-                        return Some(info);
+        // 1. Fast Win32 Window inspection first (instantaneous, zero out-of-process COM RPC lockup)
+        if let Some(info) = inspect_win32_point(pt) {
+            if !info.is_empty() {
+                if let Some(ref cls) = info.class_name {
+                    if cls == "#32769" || cls == "WorkerW" || cls == "Progman" {
+                        return None;
                     }
                 }
+                if let Some(ref name) = info.name {
+                    if name.starts_with("Desktop") || name == "Program Manager" {
+                        return None;
+                    }
+                }
+                return Some(info);
             }
         }
 
-        // 2. Fall back to Win32 Window inspection
-        inspect_win32_point(pt)
+        None
     }
 
     /// Enrich all nodes in a SceneGraph with OS metadata where visual/OCR
@@ -83,6 +89,7 @@ impl OsElementInfo {
 // UIAutomation Extraction
 // ─────────────────────────────────────────────────────────────────────────────
 
+#[allow(dead_code)]
 fn extract_uia_info(elem: &IUIAutomationElement) -> Option<OsElementInfo> {
     let name = unsafe { elem.CurrentName().ok().map(|b| b.to_string()).filter(|s| !s.trim().is_empty()) };
     let control_type_id = unsafe { elem.CurrentControlType().ok().map(|id| id.0).unwrap_or(0) };
@@ -102,6 +109,7 @@ fn extract_uia_info(elem: &IUIAutomationElement) -> Option<OsElementInfo> {
 }
 
 /// Map UIA ControlTypeId to VACT [`NodeType`] and default interactable flag.
+#[allow(dead_code)]
 fn map_uia_control_type(type_id: i32) -> (Option<NodeType>, Option<bool>) {
     // Standard UIA ControlType IDs
     match type_id {
@@ -143,14 +151,20 @@ fn inspect_win32_point(pt: POINT) -> Option<OsElementInfo> {
         (None, None)
     };
 
-    Some(OsElementInfo {
+    let info = OsElementInfo {
         name: window_text,
         control_type: node_type,
         class_name,
         automation_id: None,
         source: "win32",
         interactable,
-    })
+    };
+    // Mirror the UIA path (see inspect_point): an info struct with no name,
+    // no type, and no class carries nothing — return None instead of Some(empty).
+    if info.is_empty() {
+        return None;
+    }
+    Some(info)
 }
 
 fn get_win32_class(hwnd: HWND) -> Option<String> {

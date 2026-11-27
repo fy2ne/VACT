@@ -11,7 +11,7 @@ license = "Apache-2.0"
 authors = [
     { name = "fy2ne", email = "hello@fy2ne.me" }
 ]
-keywords = ["vact", "gemini", "vertex-ai", "cinema", "gui-agent", "os-world", "computer-use"]
+keywords = ["vact", "needle", "offline-agent", "cinema", "gui-agent", "os-world", "computer-use"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
@@ -22,7 +22,8 @@ classifiers = [
     "Programming Language :: Python :: 3.12",
 ]
 dependencies = [
-    "pydantic>=2.0.0",
+    # Named-pipe transport on Windows (the only platform vactd runs on).
+    "pywin32>=300; sys_platform == 'win32'",
 ]
 
 [project.urls]

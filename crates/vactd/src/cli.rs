@@ -34,6 +34,8 @@ pub enum Command {
     },
     /// Display help information.
     Help,
+    /// Unknown subcommand — main prints help and exits non-zero.
+    Error(String),
 }
 
 /// Parse command-line arguments into a typed [`Command`].
@@ -96,6 +98,14 @@ pub fn parse_args(args: &[String]) -> Command {
         }
         "help" | "--help" | "-h" => Command::Help,
         _ => {
+            // Bare flags without a subcommand (e.g. `vactd --overlay`) still
+            // boot the daemon — but an unknown *word* is a typo, not a flag,
+            // and must fail loudly instead of capturing the desktop.
+            if !subcmd.starts_with('-') {
+                return Command::Error(format!(
+                    "Unknown subcommand '{subcmd}'. Expected one of: start, once, status, bench, help."
+                ));
+            }
             // Handle flags passed directly without subcommand (e.g. `vactd --overlay` or `vactd --f3`)
             let overlay = args.iter().any(|a| a == "--overlay" || a == "--f3" || a == "--hud" || a == "--scientific" || a == "--hitboxes");
             let json_log = args.iter().any(|a| a == "--json-log" || a == "--json");

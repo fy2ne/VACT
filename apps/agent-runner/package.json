@@ -18,12 +18,12 @@
     "build": "tsc",
     "start": "node ./dist/cli.js",
     "dev": "tsx src/cli.ts",
+    "doctor": "tsx src/doctor.ts",
     "test": "vitest run",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
     "dotenv": "^16.4.5",
-    "google-auth-library": "^11.0.2",
     "vact-sdk": "file:../../sdks/typescript"
   },
   "devDependencies": {

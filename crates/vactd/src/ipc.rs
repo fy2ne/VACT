@@ -2,7 +2,10 @@ use std::fs::File;
 use std::io::{Read, Write};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::FromRawHandle;
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    mpsc, Arc, Mutex,
+};
 use std::thread;
 
 use vact_protocol::ipc::IpcMessage;
@@ -18,7 +21,10 @@ const PIPE_ACCESS_DUPLEX: u32 = 3;
 pub struct IpcServer {
     pipe_name: String,
     tcp_addr: Option<String>,
-    clients: Arc<Mutex<Vec<mpsc::SyncSender<IpcMessage>>>>,
+    /// (client_id, outbound queue). Entries are removed when the client's
+    /// read loop exits, so disconnected clients never leak writer threads.
+    clients: Arc<Mutex<Vec<(u64, mpsc::SyncSender<IpcMessage>)>>>,
+    next_client_id: Arc<AtomicU64>,
     latest_snapshot: Arc<Mutex<Option<vact_protocol::SceneGraph>>>,
 }
 
@@ -32,12 +38,14 @@ impl IpcServer {
             pipe_name: pipe_name.into(),
             tcp_addr: tcp_addr.map(|a| a.into()),
             clients: Arc::new(Mutex::new(Vec::new())),
+            next_client_id: Arc::new(AtomicU64::new(1)),
             latest_snapshot: Arc::new(Mutex::new(None)),
         }
     }
 
     pub fn start(&self, io_bus: std::sync::Arc<crate::io_bus::IoBus>) {
         let clients_tcp = Arc::clone(&self.clients);
+        let next_id_tcp = Arc::clone(&self.next_client_id);
         let latest_snapshot_tcp = Arc::clone(&self.latest_snapshot);
         let bus_tcp = Arc::clone(&io_bus);
 
@@ -59,17 +67,25 @@ impl IpcServer {
                     match stream_res {
                         Ok(stream) => {
                             let _ = stream.set_nodelay(true);
-                            log::info!("Client connected to IPC via TCP");
+                            let client_id = next_id_tcp.fetch_add(1, Ordering::Relaxed);
+                            log::info!("Client #{client_id} connected to IPC via TCP");
                             let (tx, rx) = mpsc::sync_channel::<IpcMessage>(128);
 
-                            let snapshot = latest_snapshot_tcp.lock().unwrap().clone();
+                            let snapshot = latest_snapshot_tcp
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .clone();
                             if let Some(snap) = snapshot {
                                 let _ = tx.send(IpcMessage::Snapshot(snap));
                             }
 
-                            clients_tcp.lock().unwrap().push(tx.clone());
+                            clients_tcp
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .push((client_id, tx.clone()));
 
                             let client_snap = Arc::clone(&latest_snapshot_tcp);
+                            let clients = Arc::clone(&clients_tcp);
                             let bus = Arc::clone(&bus_tcp);
                             let write_tx = tx.clone();
 
@@ -81,6 +97,8 @@ impl IpcServer {
 
                             thread::spawn(move || {
                                 handle_client(
+                                    client_id,
+                                    clients,
                                     read_stream,
                                     write_stream,
                                     rx,
@@ -99,6 +117,7 @@ impl IpcServer {
         }
 
         let clients = Arc::clone(&self.clients);
+        let next_id = Arc::clone(&self.next_client_id);
         let latest_snapshot = Arc::clone(&self.latest_snapshot);
         let pipe_name_str = self.pipe_name.clone();
 
@@ -136,17 +155,25 @@ impl IpcServer {
                 };
 
                 if connected {
-                    log::info!("Client connected to IPC pipe");
+                    let client_id = next_id.fetch_add(1, Ordering::Relaxed);
+                    log::info!("Client #{client_id} connected to IPC pipe");
                     let (tx, rx) = mpsc::sync_channel::<IpcMessage>(128);
 
-                    let snapshot = latest_snapshot.lock().unwrap().clone();
+                    let snapshot = latest_snapshot
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
                     if let Some(snap) = snapshot {
                         let _ = tx.send(IpcMessage::Snapshot(snap));
                     }
 
-                    clients.lock().unwrap().push(tx.clone());
+                    clients
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push((client_id, tx.clone()));
 
                     let client_snap = Arc::clone(&latest_snapshot);
+                    let clients_handle = Arc::clone(&clients);
                     let bus = std::sync::Arc::clone(&io_bus);
                     let write_tx = tx.clone();
 
@@ -159,6 +186,8 @@ impl IpcServer {
 
                     thread::spawn(move || {
                         handle_client(
+                            client_id,
+                            clients_handle,
                             read_file,
                             write_file,
                             rx,
@@ -177,16 +206,16 @@ impl IpcServer {
     }
 
     pub fn update_latest_snapshot(&self, snap: vact_protocol::SceneGraph) {
-        *self.latest_snapshot.lock().unwrap() = Some(snap);
+        *self.latest_snapshot.lock().unwrap_or_else(|e| e.into_inner()) = Some(snap);
     }
 
     pub fn broadcast(&self, msg: IpcMessage) {
         if let IpcMessage::Snapshot(snap) = &msg {
-            *self.latest_snapshot.lock().unwrap() = Some(snap.clone());
+            *self.latest_snapshot.lock().unwrap_or_else(|e| e.into_inner()) = Some(snap.clone());
         }
 
-        let mut clients = self.clients.lock().unwrap();
-        clients.retain(|tx| {
+        let mut clients = self.clients.lock().unwrap_or_else(|e| e.into_inner());
+        clients.retain(|(_, tx)| {
             match tx.try_send(msg.clone()) {
                 Ok(_) => true,
                 Err(mpsc::TrySendError::Full(_)) => {
@@ -200,6 +229,8 @@ impl IpcServer {
 }
 
 fn handle_client<R, W>(
+    client_id: u64,
+    clients: Arc<Mutex<Vec<(u64, mpsc::SyncSender<IpcMessage>)>>>,
     mut reader: R,
     mut writer: W,
     rx: mpsc::Receiver<IpcMessage>,
@@ -221,29 +252,29 @@ fn handle_client<R, W>(
     });
 
     // Read loop in current thread
+    crate::capture::attach_interactive_desktop();
     loop {
         match recv_msg(&mut reader) {
             Ok(IpcMessage::Handshake { protocol, capabilities }) => {
                 log::info!("Client handshake: {} (caps: {:?})", protocol, capabilities);
                 let vp = client_snap
                     .lock()
-                    .unwrap()
+                    .unwrap_or_else(|e| e.into_inner())
                     .as_ref()
                     .map(|s| s.viewport.clone())
-                    .unwrap_or(vact_protocol::Viewport {
-                        width: 1920,
-                        height: 1080,
-                        scale_factor: 1.0,
-                    });
+                    .unwrap_or(vact_protocol::Viewport::new(1920, 1080, 1.0));
                 let ack = IpcMessage::HandshakeAck { viewport: vp };
                 let _ = write_tx.try_send(ack);
             }
-            Ok(IpcMessage::Action { action, target_id, text, delta_y, vk, label, action_result }) => {
+            Ok(IpcMessage::Action { req_id, action, target_id, text, delta_y, vk, label, action_result, .. }) => {
                 use crate::io_bus::AgentAction;
                 let agent_action = match action.as_str() {
                     "CLICK" => Some(AgentAction::Click { target_id }),
                     "TYPE" => text.map(|t| AgentAction::Type { target_id, text: t }),
-                    "SCROLL" => Some(AgentAction::Scroll { target_id, delta_y: delta_y.unwrap_or(1) }),
+                    // Omitted delta defaults to one notch up, matching every
+                    // client's default (-120) and the documented wheel
+                    // convention (negative = up, 120 = one notch).
+                    "SCROLL" => Some(AgentAction::Scroll { target_id, delta_y: delta_y.unwrap_or(-120) }),
                     "KEY" => vk.map(|k| AgentAction::Key { target_id, vk: k }),
                     "FOCUS" => Some(AgentAction::Focus { target_id }),
                     "LEARN" => label.map(|lbl| AgentAction::Learn { target_id, label: lbl, action_result }),
@@ -259,10 +290,18 @@ fn handle_client<R, W>(
                         "V11 I/O Bus: {} node={} route={:?} ok={} {:?}",
                         result.action, result.target_id, result.route, result.ok, result.error
                     );
+                    // SCREAMING_SNAKE_CASE on the wire, matching the documented
+                    // protocol and every SDK's ActionResult type — never Rust
+                    // Debug format ("Direct"/"Ghost").
+                    let route = match result.route {
+                        crate::io_bus::RouteMode::Direct => "DIRECT",
+                        crate::io_bus::RouteMode::Ghost => "GHOST",
+                    };
                     let reply = IpcMessage::ActionResult {
+                        req_id,
                         action: result.action,
                         target_id: result.target_id,
-                        route: format!("{:?}", result.route),
+                        route: route.to_string(),
                         ok: result.ok,
                         error: result.error,
                     };
@@ -276,6 +315,15 @@ fn handle_client<R, W>(
             }
         }
     }
+
+    // Read loop exited (disconnect or framing error): remove this client's
+    // queue so its writer thread unblocks instead of leaking, even when the
+    // daemon is idle and no broadcast would prune it.
+    clients
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|(id, _)| *id != client_id);
+    log::debug!("Client #{client_id} disconnected");
 }
 
 fn send_msg<W: Write>(writer: &mut W, msg: &IpcMessage) -> std::io::Result<()> {

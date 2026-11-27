@@ -23,8 +23,8 @@ describe('MissionLogger', () => {
     const logger = new MissionLogger(tempDir);
     const { mdPath, jsonPath } = logger.startMission(
       'Search drone footage and align audio',
-      'Google AI Studio',
-      'gemini-2.5-flash',
+      'Needle Local',
+      'needle3',
       10
     );
 
@@ -34,15 +34,15 @@ describe('MissionLogger', () => {
     const initialMd = fs.readFileSync(mdPath, 'utf-8');
     expect(initialMd).toContain('VACT Agent Telemetry Log');
     expect(initialMd).toContain('Search drone footage and align audio');
-    expect(initialMd).toContain('gemini-2.5-flash');
+    expect(initialMd).toContain('needle3');
   });
 
   it('records step telemetry with reasoning, tokens, duration and action details', () => {
     const logger = new MissionLogger(tempDir);
     const { mdPath, jsonPath } = logger.startMission(
       'Search drone footage and align audio',
-      'Google AI Studio',
-      'gemini-2.5-flash',
+      'Needle Local',
+      'needle3',
       10
     );
 
@@ -76,8 +76,8 @@ describe('MissionLogger', () => {
     const logger = new MissionLogger(tempDir);
     const { mdPath, jsonPath } = logger.startMission(
       'Search drone footage and align audio',
-      'Google AI Studio',
-      'gemini-2.5-flash',
+      'Needle Local',
+      'needle3',
       10
     );
 

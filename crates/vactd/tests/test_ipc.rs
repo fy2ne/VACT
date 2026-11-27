@@ -46,7 +46,7 @@ fn test_ipc_server_client() {
 
     // 1. Send Handshake
     let handshake = IpcMessage::Handshake {
-        protocol: "VACT/1.0".to_string(),
+        protocol: vact_protocol::PROTOCOL_VERSION.to_string(),
         capabilities: vec!["test".to_string()],
     };
     send_msg(&mut client, &handshake).expect("Failed to send handshake");
@@ -65,11 +65,7 @@ fn test_ipc_server_client() {
     let dummy_snapshot = SceneGraph::new(
         1,
         123456,
-        Viewport {
-            width: 1920,
-            height: 1080,
-            scale_factor: 1.0,
-        },
+        Viewport::new(1920, 1080, 1.0),
         Some("TestWindow".to_string()),
         SceneNode::container(1, [0, 0, 1920, 1080]),
     );
@@ -89,6 +85,7 @@ fn test_ipc_server_client() {
 
     // 5. Send an action and verify reply
     let action_msg = IpcMessage::Action {
+        req_id: 0,
         action: "CLICK".to_string(),
         target_id: 1,
         text: None,
@@ -96,14 +93,26 @@ fn test_ipc_server_client() {
         vk: None,
         label: None,
         action_result: None,
+        expected_seq: None,
+        expected_dhash: None,
+        humanize: None,
+        verify_ms: None,
     };
     send_msg(&mut client, &action_msg).expect("Failed to send Action");
 
     let reply = recv_msg(&mut client).expect("Failed to receive ActionResult");
     match reply {
-        IpcMessage::ActionResult { action, target_id, .. } => {
+        IpcMessage::ActionResult { action, target_id, route, ok, error, .. } => {
             assert_eq!(action, "CLICK");
             assert_eq!(target_id, 1);
+            // The test bus holds no scene, so node #1 cannot resolve: the
+            // reply must still arrive, fail loudly, and carry a canonical route.
+            assert!(!ok, "empty scene must not report success");
+            assert!(error.is_some(), "empty scene must explain the failure");
+            assert!(
+                route == "DIRECT" || route == "GHOST",
+                "route must be canonical SCREAMING_SNAKE_CASE, got: {route}"
+            );
         }
         other => panic!("Expected ActionResult, got: {:?}", other),
     }

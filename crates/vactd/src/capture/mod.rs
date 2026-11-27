@@ -59,7 +59,17 @@ use windows::{
                 DXGI_OUTDUPL_FRAME_INFO,
             },
             Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC},
+            Gdi::{
+                BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC,
+                ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
+                SRCCOPY,
+            },
         },
+        System::StationsAndDesktops::{
+            CloseDesktop, CloseWindowStation, DESKTOP_CONTROL_FLAGS, OpenDesktopW, OpenWindowStationW, SetProcessWindowStation,
+            SetThreadDesktop,
+        },
+        UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN},
     },
 };
 
@@ -232,9 +242,16 @@ impl DxgiCapture {
     /// Returns the GPU adapter name (e.g. "NVIDIA GeForce RTX 4080").
     pub fn adapter_name(&self) -> &str { &self.adapter_name }
 
+    /// Width of the captured display in physical pixels.
+    pub fn width(&self) -> u32 { self.width }
+
+    /// Height of the captured display in physical pixels.
+    pub fn height(&self) -> u32 { self.height }
+
     /// Capture the next changed desktop frame.
     ///
-    /// Blocks up to **100 ms** waiting for the compositor to signal a new frame.
+    /// Blocks up to **150 ms** per attempt (8 attempts max) waiting for the
+    /// compositor to signal a new frame.
     /// If the desktop hasn't changed within that window the call returns
     /// `Err(e)` where `e.code() == DXGI_ERROR_WAIT_TIMEOUT`. This is not a
     /// failure — callers should sleep briefly and retry.
@@ -259,33 +276,14 @@ impl DxgiCapture {
         unsafe {
             let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
             let mut resource: Option<IDXGIResource> = None;
-
-            for attempt in 0..8 {
-                match self.duplication.AcquireNextFrame(150, &mut frame_info, &mut resource) {
-                    Ok(_) => {
-                        if resource.is_some() {
-                            // If desktop hasn't presented its first surface yet on attempt 0, release and retry
-                            if frame_info.LastPresentTime == 0 && attempt == 0 {
-                                let _ = self.duplication.ReleaseFrame();
-                                resource = None;
-                                std::thread::sleep(std::time::Duration::from_millis(20));
-                                continue;
-                            }
-                            break;
-                        }
-                    }
-                    Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT && attempt < 7 => {
-                        std::thread::sleep(std::time::Duration::from_millis(15));
-                    }
-                    Err(e) => return Err(e),
-                }
-            }
-
+            self.duplication.AcquireNextFrame(33, &mut frame_info, &mut resource)?;
             let resource = match resource {
                 Some(r) => r,
-                None => return Err(windows::core::Error::new(DXGI_ERROR_WAIT_TIMEOUT, "DXGI wait timeout")),
-            };
-            let frame_tex: ID3D11Texture2D = resource.cast()?;
+                None => {
+                    let _ = self.duplication.ReleaseFrame();
+                    return Err(windows::core::Error::new(DXGI_ERROR_WAIT_TIMEOUT, "no surface"));
+                }
+            };            let frame_tex: ID3D11Texture2D = resource.cast()?;
 
             // Upcast to ID3D11Resource for CopyResource / Map — both sides of
             // the copy must be the same interface type.
@@ -322,4 +320,233 @@ impl DxgiCapture {
             })
         }
     }
+}
+
+/// Direct GDI BitBlt capture into a BGRA8 pixel buffer.
+fn capture_gdi_direct(width: u32, height: u32) -> Result<CapturedFrame> {
+    let t0 = Instant::now();
+    unsafe {
+        let hdc_screen = GetDC(None);
+        if hdc_screen.is_invalid() {
+            return Err(windows::core::Error::from_win32());
+        }
+
+        let hdc_mem = CreateCompatibleDC(Some(hdc_screen));
+        if hdc_mem.is_invalid() {
+            let _ = ReleaseDC(None, hdc_screen);
+            return Err(windows::core::Error::from_win32());
+        }
+
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width as i32,
+                biHeight: -(height as i32), // top-down DIB
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+        let hbm = CreateDIBSection(
+            Some(hdc_screen),
+            &bmi,
+            DIB_RGB_COLORS,
+            &mut bits,
+            None,
+            0,
+        )?;
+
+        let old_bm = SelectObject(hdc_mem, hbm.into());
+
+        let blt_res = BitBlt(
+            hdc_mem,
+            0,
+            0,
+            width as i32,
+            height as i32,
+            Some(hdc_screen),
+            0,
+            0,
+            SRCCOPY,
+        );
+
+        let byte_count = (width * height * 4) as usize;
+        let mut data = vec![0u8; byte_count];
+        if blt_res.is_ok() && !bits.is_null() {
+            std::ptr::copy_nonoverlapping(bits as *const u8, data.as_mut_ptr(), byte_count);
+        }
+
+        let _ = SelectObject(hdc_mem, old_bm);
+        let _ = DeleteObject(hbm.into());
+        let _ = DeleteDC(hdc_mem);
+        let _ = ReleaseDC(None, hdc_screen);
+
+        blt_res?;
+
+        Ok(CapturedFrame {
+            width,
+            height,
+            data,
+            capture_us: t0.elapsed().as_micros() as u64,
+        })
+    }
+}
+
+/// Win32 GDI BitBlt fallback capture session.
+/// Runs inside a dedicated worker thread attached cleanly to `WinSta0\Default`.
+pub struct GdiCapture {
+    width: u32,
+    height: u32,
+    req_tx: std::sync::mpsc::SyncSender<()>,
+    res_rx: std::sync::mpsc::Receiver<Result<CapturedFrame>>,
+}
+
+impl GdiCapture {
+    pub fn new() -> Result<Self> {
+        let width = unsafe { GetSystemMetrics(SM_CXSCREEN) as u32 };
+        let height = unsafe { GetSystemMetrics(SM_CYSCREEN) as u32 };
+
+        let (req_tx, req_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (res_tx, res_rx) = std::sync::mpsc::sync_channel::<Result<CapturedFrame>>(1);
+
+        let w = width;
+        let h = height;
+
+        std::thread::Builder::new()
+            .name("vact-gdi-capture".into())
+            .spawn(move || {
+                attach_interactive_desktop();
+
+                while let Ok(()) = req_rx.recv() {
+                    let frame_res = capture_gdi_direct(w, h);
+                    if res_tx.send(frame_res).is_err() {
+                        break;
+                    }
+                }
+            })
+            .map_err(|e| windows::core::Error::new(windows::core::HRESULT(-1), e.to_string()))?;
+
+        Ok(Self {
+            width,
+            height,
+            req_tx,
+            res_rx,
+        })
+    }
+
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    pub fn capture_frame(&self) -> Result<CapturedFrame> {
+        self.req_tx
+            .send(())
+            .map_err(|e| windows::core::Error::new(windows::core::HRESULT(-1), e.to_string()))?;
+        self.res_rx
+            .recv()
+            .map_err(|e| windows::core::Error::new(windows::core::HRESULT(-1), e.to_string()))?
+    }
+}
+
+/// Ensure the current process and thread are attached to the interactive desktop (`WinSta0\Default`).
+/// Prevents E_ACCESSDENIED and handle errors when running under sandboxed shells, IDE subshells, or services.
+pub fn attach_interactive_desktop() {
+    unsafe {
+        use windows::core::w;
+        let access = 0x1000_0000u32;
+        match OpenWindowStationW(w!("WinSta0"), false, access) {
+            Ok(hwinsta) => {
+                let _ = SetProcessWindowStation(hwinsta);
+                let _ = CloseWindowStation(hwinsta);
+            }
+            Err(e) => log::warn!("OpenWindowStationW WinSta0 failed: {e}"),
+        }
+        match OpenDesktopW(w!("default"), DESKTOP_CONTROL_FLAGS(0), false, access) {
+            Ok(hdesk) => {
+                let _ = SetThreadDesktop(hdesk);
+                let _ = CloseDesktop(hdesk);
+            }
+            Err(e) => log::warn!("OpenDesktopW default failed: {e}"),
+        }
+    }
+}
+
+/// Unified desktop capture engine supporting hardware zero-copy DXGI with seamless GDI BitBlt fallback.
+pub enum DesktopCapture {
+    Dxgi(DxgiCapture),
+    Gdi(GdiCapture),
+}
+
+impl DesktopCapture {
+    pub fn new() -> Result<Self> {
+        attach_interactive_desktop();
+        match DxgiCapture::new() {
+            Ok(dxgi) => {
+                log::info!("Desktop capture initialized via DXGI Output Duplication ({})", dxgi.adapter_name());
+                Ok(Self::Dxgi(dxgi))
+            }
+            Err(e) => {
+                log::warn!("DXGI Desktop Duplication unavailable ({e}). Falling back to GDI BitBlt capture.");
+                let gdi = GdiCapture::new()?;
+                log::info!("Desktop capture initialized via Win32 GDI BitBlt ({}x{})", gdi.width(), gdi.height());
+                Ok(Self::Gdi(gdi))
+            }
+        }
+    }
+
+    pub fn capture_frame(&mut self) -> Result<CapturedFrame> {
+        match self {
+            Self::Dxgi(dxgi) => match dxgi.capture_frame() {
+                Ok(frame) => Ok(frame),
+                Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT || e.code() == DXGI_ERROR_ACCESS_LOST => Err(e),
+                Err(e) => {
+                    log::warn!("DXGI capture frame failed ({e}). Switching to GDI BitBlt fallback.");
+                    let gdi = GdiCapture::new()?;
+                    let frame = gdi.capture_frame()?;
+                    *self = Self::Gdi(gdi);
+                    Ok(frame)
+                }
+            },
+            Self::Gdi(gdi) => gdi.capture_frame(),
+        }
+    }
+
+    pub fn gpu(&self) -> Option<(ID3D11Device, ID3D11DeviceContext)> {
+        match self {
+            Self::Dxgi(d) => Some((d.device.clone(), d.context.clone())),
+            Self::Gdi(_) => None,
+        }
+    }
+
+    pub fn width(&self) -> u32 {
+        match self {
+            Self::Dxgi(d) => d.width(),
+            Self::Gdi(g) => g.width(),
+        }
+    }
+
+    pub fn height(&self) -> u32 {
+        match self {
+            Self::Dxgi(d) => d.height(),
+            Self::Gdi(g) => g.height(),
+        }
+    }
+}
+
+pub fn standalone_device() -> Result<(ID3D11Device, ID3D11DeviceContext)> {
+    let mut dev: Option<ID3D11Device> = None;
+    let mut ctx: Option<ID3D11DeviceContext> = None;
+    unsafe {
+        D3D11CreateDevice(None, D3D_DRIVER_TYPE_HARDWARE, HMODULE::default(), D3D11_CREATE_DEVICE_FLAG(0),
+            None, D3D11_SDK_VERSION, Some(&mut dev), None, Some(&mut ctx))?;
+    }
+    Ok((dev.unwrap(), ctx.unwrap()))
 }

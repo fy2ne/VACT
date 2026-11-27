@@ -96,7 +96,7 @@ fn test_full_scene_graph_pipeline() {
     );
 
     // ── Top-level structure ────────────────────────────────────────────────
-    assert_eq!(sg.protocol, "VACT/1.0");
+    assert_eq!(sg.protocol, vact_protocol::PROTOCOL_VERSION);
     assert_eq!(sg.seq, 42);
     assert_eq!(sg.active_window, Some("Discord".to_string()));
     assert_eq!(sg.viewport.width, 1920);
@@ -180,7 +180,7 @@ fn test_full_scene_graph_pipeline() {
 
     // Verify key wire format details in raw JSON string
     assert!(json.contains("\"protocol\""));
-    assert!(json.contains("\"VACT/1.0\""));
+    assert!(json.contains(&format!("\"{}\"", vact_protocol::PROTOCOL_VERSION)));
     assert!(json.contains("\"CONTAINER\""));
     assert!(json.contains("\"BUTTON\""));
     assert!(json.contains("\"INPUT_FIELD\""));

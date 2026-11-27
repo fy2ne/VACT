@@ -1,49 +1,39 @@
 /**
- * Google Cloud AI Provider Factory
- * Exclusively supports Google Cloud Vertex AI and Google AI Studio (Gemini 2.5 / 2.0).
+ * Provider Factory
+ *
+ * VACT agent runner is currently single-backend: the offline Needle Local
+ * engine (see providers/needle.ts). The ILLMProvider interface stays so a
+ * future fast local backend can drop in without touching the runner.
  */
 
 import type { ILLMProvider } from './base.js';
-import { GeminiProvider } from './gemini.js';
-import { VertexAIProvider } from './vertex.js';
+import { NeedleProvider } from './needle.js';
 
 export type { ILLMProvider, LLMResponse } from './base.js';
-export { GeminiProvider } from './gemini.js';
-export { VertexAIProvider } from './vertex.js';
+export { NeedleProvider } from './needle.js';
 
-export type GoogleBackendType = 'vertex' | 'ai-studio' | 'gemini' | string;
+export type BackendType = 'needle' | 'local';
 
 export function getProvider(
-  backend: GoogleBackendType = 'vertex',
-  model = process.env['GEMINI_MODEL'] ?? process.env['DEFAULT_MODEL'] ?? 'gemini-2.5-flash',
-  apiKey?: string,
-  projectId?: string,
-  location?: string
+  backend: BackendType = 'needle',
+  _model?: string,
+  _apiKey?: string,
+  _projectId?: string,
+  _location?: string
 ): ILLMProvider {
   const norm = backend.toLowerCase();
 
   switch (norm) {
-    case 'vertex':
-    case 'vertexai':
-    case 'gcp':
-    case 'google-cloud':
-      return new VertexAIProvider(
-        model,
-        projectId ?? process.env['GOOGLE_CLOUD_PROJECT'] ?? process.env['GCP_PROJECT_ID'],
-        location ?? process.env['GOOGLE_CLOUD_LOCATION'] ?? 'us-central1',
-        apiKey ?? process.env['VERTEX_API_KEY'] ?? process.env['GEMINI_API_KEY'],
-        process.env['GOOGLE_APPLICATION_CREDENTIALS']
-      );
-
-    case 'gemini':
-    case 'ai-studio':
-    case 'aistudio':
-    case 'google':
-      return new GeminiProvider(model, apiKey ?? process.env['GEMINI_API_KEY'] ?? process.env['VERTEX_API_KEY']);
+    case 'needle':
+    case 'needle-local':
+    case 'local':
+      // Needle takes no positional args (model is fixed to needle3):
+      // endpoint/python selection lives in NEEDLE_SIDECAR_URL / NEEDLE_PYTHON.
+      return new NeedleProvider({ baseUrl: process.env['NEEDLE_SIDECAR_URL'] });
 
     default:
       throw new Error(
-        `Invalid backend: "${backend}". This engine is exclusively built on Google Cloud AI. Supported backends: 'vertex' (Google Cloud Vertex AI) and 'ai-studio' (Google AI Studio).`
+        `Invalid backend: "${backend}". VACT agent runner currently supports only 'needle' (offline Needle Local).`
       );
   }
 }

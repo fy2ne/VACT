@@ -17,7 +17,7 @@ export interface WireframeOptions {
  */
 export function isConsoleNoise(label?: string): boolean {
   if (!label) return false;
-  return /npm\.cmd|vact-agent|tsx src|\[\s*STEP|GEMINI REASONING|Terminate batch job|cd apps|C:\\Users|SYSTEM CORE TELEMETRY|Direct3D11 Vector Engine|Sub-Pixel Bus|Vision Overhead|Action:|status:\s*SUCCESS|The system cannot find the path|logs\/mission_|dev --fast|Parallel Search returned|Active Model:|Session Timestamp|vact-protocol|vactd|C:\\Windows\\system32/i.test(
+  return /npm\.cmd|vact-agent|tsx src|\[\s*STEP|NEEDLE REASONING|Terminate batch job|cd apps|C:\\Users|SYSTEM CORE TELEMETRY|Direct3D11 Vector Engine|Sub-Pixel Bus|Vision Overhead|Action:|status:\s*SUCCESS|The system cannot find the path|logs\/mission_|dev --fast|Parallel Search returned|Active Model:|Session Timestamp|vact-protocol|vactd|C:\\Windows\\system32/i.test(
     label
   );
 }

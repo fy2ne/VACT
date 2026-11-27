@@ -80,7 +80,9 @@ impl MemoryStore {
 
     /// Look up a cached semantic label and properties by perceptual hash and app process name.
     pub fn lookup(&self, phash: &str, app: &str) -> Option<MemoryEntry> {
-        let conn = self.conn.lock().ok()?;
+        // Recover the guard on poison (a prior panic elsewhere) instead of
+        // masquerading the failure as a cache miss.
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut stmt = conn
             .prepare_cached(
                 "SELECT phash, app, label, node_type, action_result, confidence, seen_count
@@ -119,7 +121,9 @@ impl MemoryStore {
             .map(|d| d.as_micros() as i64)
             .unwrap_or(0);
 
-        let conn = self.conn.lock().map_err(|_| rusqlite::Error::ExecuteReturnedResults)?;
+        // Recover the guard on poison instead of misreporting it as an
+        // unrelated SQLite error variant.
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.execute(
             r#"
             INSERT INTO memory (phash, app, label, node_type, action_result, confidence, seen_count, last_seen_us)
@@ -145,12 +149,13 @@ impl MemoryStore {
             .map(|d| d.as_micros() as i64)
             .unwrap_or(0);
 
-        if let Ok(conn) = self.conn.lock() {
-            let _ = conn.execute(
-                "UPDATE memory SET seen_count = seen_count + 1, last_seen_us = ?1 WHERE phash = ?2 AND app = ?3",
-                params![now_us, phash, app],
-            );
-        }
+        // Recover the guard on poison (a prior panic elsewhere) instead of
+        // silently dropping the hit on the floor.
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = conn.execute(
+            "UPDATE memory SET seen_count = seen_count + 1, last_seen_us = ?1 WHERE phash = ?2 AND app = ?3",
+            params![now_us, phash, app],
+        );
     }
 }
 
@@ -178,7 +183,7 @@ fn enrich_node_memory_recursive(
     app_name: &str,
     memory: &MemoryStore,
 ) {
-    let [x1, y1, x2, y2] = node.bounds;
+    let [x1, y1, x2, y2] = node.bounds.map(|v| v.max(0) as u32);
 
     // 1. Always compute and attach perceptual hash if not already computed
     if node.phash.is_none() && frame_w > 0 && frame_h > 0 && !frame_data.is_empty() {
@@ -270,32 +275,15 @@ mod tests {
             .learn(phash, "code.exe", "Explorer Toggle", "BUTTON", None)
             .expect("learn");
 
-        let node = SceneNode {
-            id: 1,
-            node_type: NodeType::Icon,
-            bounds: [10, 10, 30, 30],
-            label: None,
-            value: None,
-            focused: None,
-            interactable: None,
-            disabled: None,
-            children: Vec::new(),
-            source: None,
-            class_name: None,
-            phash: Some(phash.to_string()),
-            color: None,
-            color_hex: None,
-        };
+        let mut node = SceneNode::container(1, [10, 10, 30, 30]);
+        node.node_type = NodeType::Icon;
+        node.phash = Some(phash.to_string());
 
         let mut graph = SceneGraph {
-            protocol: "VACT/1.0".to_string(),
+            protocol: vact_protocol::PROTOCOL_VERSION.to_string(),
             seq: 1,
             timestamp_us: 1000,
-            viewport: vact_protocol::Viewport {
-                width: 1920,
-                height: 1080,
-                scale_factor: 1.0,
-            },
+            viewport: vact_protocol::Viewport::new(1920, 1080, 1.0),
             active_window: Some("code.exe".to_string()),
             root: node.clone(),
         };

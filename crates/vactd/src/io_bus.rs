@@ -19,10 +19,11 @@ use serde::{Deserialize, Serialize};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM, POINT};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
-    KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC,
+    KEYBD_EVENT_FLAGS, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC,
     MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE,
     MOUSEEVENTF_WHEEL, MOUSEINPUT, VIRTUAL_KEY,
 };
+use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::UI::WindowsAndMessaging::{
     GetClassNameW, GetCursorPos, GetForegroundWindow, GetSystemMetrics, PostMessageW,
     SM_CXSCREEN, SM_CYSCREEN, WM_CHAR, WM_KEYDOWN, WM_KEYUP,
@@ -156,9 +157,9 @@ pub fn detect_route_mode() -> RouteMode {
 pub fn to_absolute(x: i32, y: i32, vw: i32, vh: i32) -> (i32, i32) {
     let sw = if vw > 0 { vw } else { unsafe { GetSystemMetrics(SM_CXSCREEN) } };
     let sh = if vh > 0 { vh } else { unsafe { GetSystemMetrics(SM_CYSCREEN) } };
-    let nx = (x * 65535) / sw.max(1);
-    let ny = (y * 65535) / sh.max(1);
-    (nx, ny)
+    let nx = (x as i64 * 65535) / (sw as i64 - 1).max(1);
+    let ny = (y as i64 * 65535) / (sh as i64 - 1).max(1);
+    (nx.clamp(0, 65535) as i32, ny.clamp(0, 65535) as i32)
 }
 
 /// Smoothly glides the mouse cursor to (target_x, target_y) using human-like ease-in-out interpolation.
@@ -267,8 +268,6 @@ pub fn direct_click(x: i32, y: i32, vw: i32, vh: i32) -> windows::core::Result<(
 
 /// Type a UTF-16 string via `SendInput` KEYEVENTF_UNICODE key events.
 pub fn direct_type(text: &str) -> windows::core::Result<()> {
-    let mut events: Vec<INPUT> = Vec::with_capacity(text.encode_utf16().count() * 2);
-
     for ch in text.encode_utf16() {
         let down = INPUT {
             r#type: INPUT_KEYBOARD,
@@ -294,16 +293,12 @@ pub fn direct_type(text: &str) -> windows::core::Result<()> {
                 },
             },
         };
-        events.push(down);
-        events.push(up);
-    }
-
-    if events.is_empty() {
-        return Ok(());
-    }
-    let sent = unsafe { SendInput(&events, std::mem::size_of::<INPUT>() as i32) };
-    if sent != events.len() as u32 {
-        return Err(windows::core::Error::from_win32());
+        let events = [down, up];
+        let sent = unsafe { SendInput(&events, std::mem::size_of::<INPUT>() as i32) };
+        if sent != events.len() as u32 {
+            return Err(windows::core::Error::from_win32());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(4));
     }
     Ok(())
 }
@@ -313,13 +308,27 @@ pub fn direct_key(vk: u16) -> windows::core::Result<()> {
     let vkey = VIRTUAL_KEY(vk);
     let scan = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) } as u16;
 
+    let is_extended = matches!(
+        vk,
+        91 | 92 | 93           // LWIN, RWIN, APPS
+        | 33 | 34 | 35 | 36     // PAGE_UP, PAGE_DOWN, END, HOME
+        | 37 | 38 | 39 | 40     // LEFT, UP, RIGHT, DOWN
+        | 45 | 46               // INSERT, DELETE
+    );
+
+    let base_flags = if is_extended {
+        KEYEVENTF_EXTENDEDKEY
+    } else {
+        KEYBD_EVENT_FLAGS(0)
+    };
+
     let down = INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
             ki: KEYBDINPUT {
                 wVk: vkey,
                 wScan: scan,
-                dwFlags: KEYBD_EVENT_FLAGS(0),
+                dwFlags: base_flags,
                 time: 0,
                 dwExtraInfo: 0,
             },
@@ -331,22 +340,57 @@ pub fn direct_key(vk: u16) -> windows::core::Result<()> {
             ki: KEYBDINPUT {
                 wVk: vkey,
                 wScan: scan,
-                dwFlags: KEYEVENTF_KEYUP,
+                dwFlags: base_flags | KEYEVENTF_KEYUP,
                 time: 0,
                 dwExtraInfo: 0,
             },
         },
     };
 
-    let events = [down, up];
-    let sent = unsafe { SendInput(&events, std::mem::size_of::<INPUT>() as i32) };
-    if sent != events.len() as u32 {
-        return Err(windows::core::Error::from_win32());
+    unsafe {
+        let sent_down = SendInput(&[down], std::mem::size_of::<INPUT>() as i32);
+        if sent_down != 1 {
+            return Err(windows::core::Error::from_win32());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        let sent_up = SendInput(&[up], std::mem::size_of::<INPUT>() as i32);
+        if sent_up != 1 {
+            return Err(windows::core::Error::from_win32());
+        }
     }
     Ok(())
 }
 
+/// Release all modifier keys to prevent stuck keys after chords or cancellations.
+pub fn release_all_modifiers() {
+    for &vk in &[0x5B, 0x5C, 0x11, 0x12, 0x10] {
+        let scan = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) } as u16;
+        let up = INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VIRTUAL_KEY(vk),
+                    wScan: scan,
+                    dwFlags: if vk == 0x5B || vk == 0x5C { KEYEVENTF_KEYUP | KEYEVENTF_EXTENDEDKEY } else { KEYEVENTF_KEYUP },
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        };
+        let _ = unsafe { SendInput(&[up], std::mem::size_of::<INPUT>() as i32) };
+    }
+}
+
 /// Send a vertical scroll wheel event at the given screen coordinates.
+///
+/// `delta_y` follows the repository-wide wheel convention: negative = scroll
+/// up, positive = scroll down, in `WHEEL_DELTA` units where 120 is one notch
+/// (see the agent system prompt and all SDKs). Win32 reads `mouseData` as a
+/// *signed* delta with the opposite polarity (positive = forward/up), so the
+/// value is negated here and passed through unscaled — callers already speak
+/// wheel units. `MOVE` is combined into the same event because a bare `WHEEL`
+/// event ignores `dx`/`dy` and would hit whatever window sits under the
+/// current cursor instead of the target.
 pub fn direct_scroll(x: i32, y: i32, delta_y: i32, vw: i32, vh: i32) -> windows::core::Result<()> {
     let (ax, ay) = to_absolute(x, y, vw, vh);
     let ev = INPUT {
@@ -355,9 +399,8 @@ pub fn direct_scroll(x: i32, y: i32, delta_y: i32, vw: i32, vh: i32) -> windows:
             mi: MOUSEINPUT {
                 dx: ax,
                 dy: ay,
-                // WHEEL_DELTA = 120 per notch; positive = up, negative = down
-                mouseData: (delta_y * 120) as u32,
-                dwFlags: MOUSEEVENTF_WHEEL | MOUSEEVENTF_ABSOLUTE,
+                mouseData: delta_y.wrapping_neg() as u32,
+                dwFlags: MOUSEEVENTF_WHEEL | MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE,
                 time: 0,
                 dwExtraInfo: 0,
             },
@@ -418,7 +461,6 @@ pub fn ghost_key(hwnd: HWND, vk: u16) -> windows::core::Result<()> {
 pub struct IoBus {
     scene: std::sync::Arc<std::sync::Mutex<Option<vact_protocol::SceneGraph>>>,
     emergency_stopped: std::sync::atomic::AtomicBool,
-    last_click: std::sync::Mutex<Option<(u32, std::time::Instant)>>,
     memory: Option<std::sync::Arc<crate::memory::MemoryStore>>,
 }
 
@@ -427,7 +469,6 @@ impl IoBus {
         Self {
             scene: std::sync::Arc::new(std::sync::Mutex::new(None)),
             emergency_stopped: std::sync::atomic::AtomicBool::new(false),
-            last_click: std::sync::Mutex::new(None),
             memory: None,
         }
     }
@@ -436,7 +477,6 @@ impl IoBus {
         Self {
             scene: std::sync::Arc::new(std::sync::Mutex::new(None)),
             emergency_stopped: std::sync::atomic::AtomicBool::new(false),
-            last_click: std::sync::Mutex::new(None),
             memory: Some(memory),
         }
     }
@@ -444,6 +484,7 @@ impl IoBus {
     /// Emergency stop: freeze all I/O dispatch immediately (triggered by F12 safety key).
     pub fn trigger_emergency_stop(&self) {
         self.emergency_stopped.store(true, std::sync::atomic::Ordering::SeqCst);
+        release_all_modifiers();
     }
 
     /// Reset emergency stop and restore normal I/O bus operation.
@@ -458,12 +499,15 @@ impl IoBus {
 
     /// Update the cached scene graph (called after every V9 diff pass).
     pub fn update_scene(&self, graph: vact_protocol::SceneGraph) {
-        *self.scene.lock().unwrap() = Some(graph);
+        // Recover the guard on poison (a prior panic elsewhere) instead of
+        // panicking the 60 FPS perception thread.
+        *self.scene.lock().unwrap_or_else(|e| e.into_inner()) = Some(graph);
     }
 
     /// Dispatch an agent action. Returns an [`ActionResult`] describing what
     /// happened — never panics.
     pub fn dispatch(&self, action: AgentAction) -> ActionResult {
+        crate::capture::attach_interactive_desktop();
         let (action_name, target_id) = match &action {
             AgentAction::Click { target_id } => ("CLICK", *target_id),
             AgentAction::Type { target_id, .. } => ("TYPE", *target_id),
@@ -488,24 +532,30 @@ impl IoBus {
 
         // Handle LEARN action directly (updates memory store and local scene graph)
         if let AgentAction::Learn { target_id, ref label, ref action_result } = action {
-            let mut scene_guard = self.scene.lock().unwrap();
-            let mut learned = false;
-            let mut phash_found = None;
-            let mut app_name = "*".to_string();
+            // Scope the scene lock: it must not be held across the SQLite
+            // write below, for the same reason as the main path (see below).
+            let (learned, phash_found, app_name) = {
+                let mut scene_guard = self.scene.lock().unwrap_or_else(|e| e.into_inner());
+                let mut learned = false;
+                let mut phash_found = None;
+                let mut app_name = "*".to_string();
 
-            if let Some(ref mut scene) = *scene_guard {
-                if let Some(ref active) = scene.active_window {
-                    app_name = active.clone();
-                }
-                if let Some(node) = find_node_mut(&mut scene.root, target_id) {
-                    node.label = Some(label.clone());
-                    node.source = Some("memory".to_string());
-                    if let Some(ref ph) = node.phash {
-                        phash_found = Some(ph.clone());
+                if let Some(ref mut scene) = *scene_guard {
+                    if let Some(ref active) = scene.active_window {
+                        app_name = active.clone();
                     }
-                    learned = true;
+                    if let Some(node) = find_node_mut(&mut scene.root, target_id) {
+                        node.label = Some(label.clone());
+                        node.source = Some("memory".to_string());
+                        if let Some(ref ph) = node.phash {
+                            phash_found = Some(ph.clone());
+                        }
+                        learned = true;
+                    }
                 }
-            }
+
+                (learned, phash_found, app_name)
+            };
 
             if let (Some(phash), Some(ref mem)) = (phash_found, &self.memory) {
                 let _ = mem.learn(&phash, &app_name, label, "BUTTON", action_result.as_deref());
@@ -525,13 +575,20 @@ impl IoBus {
             };
         }
 
-        let scene_guard = self.scene.lock().unwrap();
-        let scene_ref = scene_guard.as_ref();
-
-        let coords = scene_ref.and_then(|g| resolve_coords(g, target_id));
-        let (vw, vh) = scene_ref
-            .map(|g| (g.viewport.width as i32, g.viewport.height as i32))
-            .unwrap_or((0, 0));
+        // Snapshot everything needed out of the scene graph, then release the
+        // lock BEFORE any blocking SendInput call or sleep: the perception
+        // thread calls update_scene() every ~16ms and must never queue behind
+        // a ~120ms smooth mouse glide or a 100ms focus pause.
+        let (coords, (vw, vh)) = {
+            let scene_guard = self.scene.lock().unwrap_or_else(|e| e.into_inner());
+            let scene_ref = scene_guard.as_ref();
+            (
+                scene_ref.and_then(|g| resolve_coords(g, target_id)),
+                scene_ref
+                    .map(|g| (g.viewport.width as i32, g.viewport.height as i32))
+                    .unwrap_or((0, 0)),
+            )
+        };
         let route = detect_route_mode();
         let hwnd = unsafe { GetForegroundWindow() };
 
@@ -542,13 +599,18 @@ impl IoBus {
         let result = match action {
             AgentAction::Click { .. } => {
                 if let Some((x, y)) = coords {
-                    // Update last click record for launch debounce tracking
-                    *self.last_click.lock().unwrap() = Some((target_id, std::time::Instant::now()));
-
                     match route {
                         RouteMode::Direct => direct_click(x, y, vw, vh).map_err(|e| e.to_string()),
                         RouteMode::Ghost => {
-                            ghost_click(hwnd, x, y).map_err(|e| e.to_string())
+                            // ghost_click takes CLIENT-area coords: convert the
+                            // screen-space node centre first, or the click lands
+                            // offset by the window origin.
+                            let mut pt = POINT { x, y };
+                            if unsafe { ScreenToClient(hwnd, &mut pt) }.as_bool() {
+                                ghost_click(hwnd, pt.x, pt.y).map_err(|e| e.to_string())
+                            } else {
+                                Err("ScreenToClient failed".to_string())
+                            }
                         }
                     }
                 } else {

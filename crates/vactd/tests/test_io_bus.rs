@@ -34,7 +34,7 @@ fn make_graph() -> SceneGraph {
     SceneGraph::new(
         1,
         999_000,
-        Viewport { width: 1920, height: 1080, scale_factor: 1.0 },
+        Viewport::new(1920, 1080, 1.0),
         Some("TestApp".into()),
         root,
     )
@@ -138,6 +138,7 @@ fn test_agent_action_json_key() {
 #[test]
 fn test_ipc_action_roundtrip() {
     let msg = IpcMessage::Action {
+        req_id: 0,
         action: "CLICK".into(),
         target_id: 42,
         text: None,
@@ -145,13 +146,17 @@ fn test_ipc_action_roundtrip() {
         vk: None,
         label: None,
         action_result: None,
+        expected_seq: None,
+        expected_dhash: None,
+        humanize: None,
+        verify_ms: None,
     };
 
     let json = serde_json::to_string(&msg).unwrap();
     let decoded: IpcMessage = serde_json::from_str(&json).unwrap();
 
     match decoded {
-        IpcMessage::Action { action, target_id, text, delta_y, vk, label, action_result } => {
+        IpcMessage::Action { action, target_id, text, delta_y, vk, label, action_result, .. } => {
             assert_eq!(action, "CLICK");
             assert_eq!(target_id, 42);
             assert!(text.is_none());
@@ -167,6 +172,7 @@ fn test_ipc_action_roundtrip() {
 #[test]
 fn test_ipc_action_type_roundtrip() {
     let msg = IpcMessage::Action {
+        req_id: 0,
         action: "TYPE".into(),
         target_id: 99,
         text: Some("hello world".into()),
@@ -174,6 +180,10 @@ fn test_ipc_action_type_roundtrip() {
         vk: None,
         label: None,
         action_result: None,
+        expected_seq: None,
+        expected_dhash: None,
+        humanize: None,
+        verify_ms: None,
     };
 
     let json = serde_json::to_string(&msg).unwrap();
@@ -192,9 +202,10 @@ fn test_ipc_action_type_roundtrip() {
 #[test]
 fn test_ipc_action_result_roundtrip() {
     let msg = IpcMessage::ActionResult {
+        req_id: 0,
         action: "CLICK".into(),
         target_id: 42,
-        route: "Direct".into(),
+        route: "DIRECT".into(),
         ok: true,
         error: None,
     };
@@ -237,10 +248,10 @@ fn test_to_absolute_viewport_normalization() {
     let (nx, ny) = to_absolute(1920, 1080, 1920, 1080);
     assert_eq!((nx, ny), (65535, 65535));
 
-    // Center (960, 540) maps to ~32767
+    // scaled by (extent - 1), so center sits slightly above 32767
     let (nx, ny) = to_absolute(960, 540, 1920, 1080);
-    assert!((nx as i32 - 32767).abs() <= 1);
-    assert!((ny as i32 - 32767).abs() <= 1);
+    assert!((nx as i64 - 960 * 65535 / 1919).abs() <= 1);
+    assert!((ny as i64 - 540 * 65535 / 1079).abs() <= 1);
 }
 
 #[test]
@@ -248,27 +259,14 @@ fn test_learn_action_dispatch() {
     let memory = std::sync::Arc::new(vactd::memory::MemoryStore::open_in_memory().unwrap());
     let bus = IoBus::with_memory(std::sync::Arc::clone(&memory));
 
-    let node = SceneNode {
-        id: 77,
-        node_type: NodeType::Icon,
-        bounds: [100, 100, 150, 150],
-        label: None,
-        value: None,
-        focused: None,
-        interactable: None,
-        disabled: None,
-        children: Vec::new(),
-        source: None,
-        class_name: None,
-        phash: Some("1122334455667788".to_string()),
-        color: None,
-        color_hex: None,
-    };
+    let mut node = SceneNode::container(77, [100, 100, 150, 150]);
+    node.node_type = NodeType::Icon;
+    node.phash = Some("1122334455667788".to_string());
     let graph = SceneGraph {
-        protocol: "VACT/1.0".to_string(),
+        protocol: vact_protocol::PROTOCOL_VERSION.to_string(),
         seq: 1,
         timestamp_us: 1000,
-        viewport: Viewport { width: 1920, height: 1080, scale_factor: 1.0 },
+        viewport: Viewport::new(1920, 1080, 1.0),
         active_window: Some("test_app.exe".to_string()),
         root: node,
     };

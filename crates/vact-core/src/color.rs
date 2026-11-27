@@ -1,32 +1,33 @@
-//! Photometric Color Analyzer — Zero-copy GPU/Frame buffer color extraction.
-//!
-//! Analyzes sub-rectangles `[x1, y1, x2, y2]` within a raw BGRA image buffer
-//! to extract dominant RGB values, hex codes, perceived luminance, and
-//! semantic color classifications ("red", "blue", "green", "orange", "yellow",
-//! "purple", "cyan", "dark_gray", "white", "black").
-
 use serde::{Deserialize, Serialize};
 use crate::BoundingBox;
 
-/// Structured photometric color information for a discrete UI component.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ColorInfo {
-    /// Semantic color classification name.
-    /// Values: "red", "blue", "green", "orange", "yellow", "purple", "cyan", "magenta", "white", "black", "dark_gray", "gray".
     pub name: String,
-    /// Primary 6-character hex code in `#RRGGBB` format.
     pub hex: String,
-    /// Perceived luminance $Y \in [0.0..1.0]$ according to Rec. 601 ($Y = 0.299R + 0.587G + 0.114B$).
     pub luminance: f32,
-    /// Whether this component has a dark background/appearance ($Y < 0.45$).
     pub is_dark: bool,
 }
 
-/// Analyze the photometric color profile of a bounding box region in a BGRA frame.
-///
-/// # Performance
-/// Executes with strided subsampling (up to ~64 samples per box), taking
-/// less than $1\,\mu\text{s}$ per UI element.
+/// Unpack a little-endian `0xAABBGGRR` (`[r, g, b, a]`) color into `ColorInfo`.
+pub fn color_info_from_rgba(rgba: u32) -> ColorInfo {
+    let [r, g, b, _a] = rgba.to_le_bytes();
+    color_info_from_rgb(r, g, b)
+}
+
+pub fn color_info_from_rgb(r: u8, g: u8, b: u8) -> ColorInfo {
+    let hex = format!("#{:02X}{:02X}{:02X}", r, g, b);
+    let luminance = (0.299 * (r as f32) + 0.587 * (g as f32) + 0.114 * (b as f32)) / 255.0;
+    let is_dark = luminance < 0.45;
+    let name = classify_rgb_to_semantic_name(r, g, b, luminance);
+    ColorInfo {
+        name,
+        hex,
+        luminance,
+        is_dark,
+    }
+}
+
 pub fn analyze_region_color(
     bgra_data: &[u8],
     img_w: u32,
@@ -68,13 +69,9 @@ pub fn analyze_region_color(
         while cx < x2 as usize {
             let offset = row_stride + cx * 4;
             if offset + 3 < bgra_data.len() {
-                let b = bgra_data[offset] as u64;
-                let g = bgra_data[offset + 1] as u64;
-                let r = bgra_data[offset + 2] as u64;
-
-                sum_b += b;
-                sum_g += g;
-                sum_r += r;
+                sum_b += bgra_data[offset] as u64;
+                sum_g += bgra_data[offset + 1] as u64;
+                sum_r += bgra_data[offset + 2] as u64;
                 count += 1;
             }
             cx += step_x;
@@ -94,22 +91,9 @@ pub fn analyze_region_color(
     let avg_r = (sum_r / count) as u8;
     let avg_g = (sum_g / count) as u8;
     let avg_b = (sum_b / count) as u8;
-
-    let hex = format!("#{:02X}{:02X}{:02X}", avg_r, avg_g, avg_b);
-    let luminance = (0.299 * (avg_r as f32) + 0.587 * (avg_g as f32) + 0.114 * (avg_b as f32)) / 255.0;
-    let is_dark = luminance < 0.45;
-
-    let name = classify_rgb_to_semantic_name(avg_r, avg_g, avg_b, luminance);
-
-    ColorInfo {
-        name,
-        hex,
-        luminance,
-        is_dark,
-    }
+    color_info_from_rgb(avg_r, avg_g, avg_b)
 }
 
-/// Helper to analyze a [`BoundingBox`] directly.
 #[inline]
 pub fn analyze_bbox_color(
     bgra_data: &[u8],
@@ -120,7 +104,6 @@ pub fn analyze_bbox_color(
     analyze_region_color(bgra_data, img_w, img_h, bbox.x, bbox.y, bbox.right(), bbox.bottom())
 }
 
-/// Convert average RGB to HSV and classify into human/agent friendly semantic color names.
 fn classify_rgb_to_semantic_name(r: u8, g: u8, b: u8, luma: f32) -> String {
     let rf = r as f32 / 255.0;
     let gf = g as f32 / 255.0;
@@ -130,11 +113,9 @@ fn classify_rgb_to_semantic_name(r: u8, g: u8, b: u8, luma: f32) -> String {
     let min = rf.min(gf).min(bf);
     let delta = max - min;
 
-    // Saturation & Value
     let s = if max == 0.0 { 0.0 } else { delta / max };
     let v = max;
 
-    // Achromatic / Monochromatic checks
     if v < 0.18 {
         return "black".to_string();
     }
@@ -151,7 +132,6 @@ fn classify_rgb_to_semantic_name(r: u8, g: u8, b: u8, luma: f32) -> String {
         }
     }
 
-    // Hue calculation in degrees [0..360)
     let mut h = if delta == 0.0 {
         0.0
     } else if (max - rf).abs() < 1e-5 {
@@ -166,7 +146,6 @@ fn classify_rgb_to_semantic_name(r: u8, g: u8, b: u8, luma: f32) -> String {
         h += 360.0;
     }
 
-    // Classify by Hue sector
     if h < 18.0 || h >= 345.0 {
         "red".to_string()
     } else if h < 45.0 {
@@ -193,7 +172,6 @@ mod tests {
     #[test]
     fn test_color_classification_red() {
         let mut bgra = vec![0u8; 100 * 100 * 4];
-        // Fill with pure Red in BGRA (B=0, G=0, R=255, A=255)
         for i in (0..bgra.len()).step_by(4) {
             bgra[i] = 0;
             bgra[i + 1] = 0;
@@ -209,7 +187,6 @@ mod tests {
     #[test]
     fn test_color_classification_blue() {
         let mut bgra = vec![0u8; 100 * 100 * 4];
-        // Fill with pure Blue in BGRA (B=255, G=0, R=0, A=255)
         for i in (0..bgra.len()).step_by(4) {
             bgra[i] = 255;
             bgra[i + 1] = 0;
@@ -225,7 +202,6 @@ mod tests {
     #[test]
     fn test_color_classification_dark_theme() {
         let mut bgra = vec![0u8; 100 * 100 * 4];
-        // Fill with dark slate (B=30, G=30, R=30, A=255)
         for i in (0..bgra.len()).step_by(4) {
             bgra[i] = 30;
             bgra[i + 1] = 30;
@@ -236,5 +212,14 @@ mod tests {
         let info = analyze_region_color(&bgra, 100, 100, 0, 0, 100, 100);
         assert_eq!(info.name, "black");
         assert!(info.is_dark);
+    }
+
+    #[test]
+    fn test_color_info_from_rgba() {
+        let packed = u32::from_le_bytes([0x00, 0xFF, 0x00, 0xFF]);
+        let info = color_info_from_rgba(packed);
+        assert_eq!(info.name, "green");
+        assert_eq!(info.hex, "#00FF00");
+        assert!(!info.is_dark);
     }
 }

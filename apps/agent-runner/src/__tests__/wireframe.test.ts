@@ -57,7 +57,7 @@ describe('2D Spatial UI Wireframe Renderer', () => {
 
   it('filters console noise correctly', () => {
     expect(isConsoleNoise('npm.cmd run dev --fast')).toBe(true);
-    expect(isConsoleNoise('[STEP 01/20] GEMINI REASONING')).toBe(true);
+    expect(isConsoleNoise('[STEP 01/20] NEEDLE REASONING')).toBe(true);
     expect(isConsoleNoise('DaVinci Resolve - Edit')).toBe(false);
     expect(isConsoleNoise('Import Media')).toBe(false);
   });

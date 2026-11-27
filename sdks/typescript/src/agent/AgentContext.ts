@@ -54,6 +54,13 @@ export class AgentContext {
   private readonly _transport: ITransport;
   private readonly _pending: Map<string, PendingAction>;
   private readonly _timeoutMs: number;
+  /**
+   * Serialization chain for dispatches. `vactd` correlates `ACTION_RESULT`
+   * by `${action}:${target_id}` with no nonce, so two identical in-flight
+   * dispatches would overwrite each other's waiter and hang one promise
+   * until timeout. Chaining guarantees at most one outstanding dispatch.
+   */
+  private _queue: Promise<unknown> = Promise.resolve();
 
   /** @internal — instantiate via `client.agent()` */
   public constructor(
@@ -146,7 +153,23 @@ export class AgentContext {
 
   // ── Private dispatch ──────────────────────────────────────────────────────
 
-  private async _dispatch(
+  private _dispatch(
+    action: ActionResultMessage['action'],
+    targetId: number,
+    extra: { text?: string; delta_y?: number; vk?: number; label?: string; action_result?: string } = {},
+  ): Promise<ActionResultMessage> {
+    // Serialize: the next dispatch starts only after the previous settles
+    // (fulfilled or rejected — the chain itself never breaks).
+    const run = (): Promise<ActionResultMessage> => this._sendAndWait(action, targetId, extra);
+    const result = this._queue.then(run, run);
+    this._queue = result.then(
+      () => undefined,
+      () => undefined,
+    );
+    return result;
+  }
+
+  private async _sendAndWait(
     action: ActionResultMessage['action'],
     targetId: number,
     extra: { text?: string; delta_y?: number; vk?: number; label?: string; action_result?: string } = {},

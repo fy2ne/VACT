@@ -140,6 +140,7 @@ pub fn get_running_apps() -> Vec<AppInfo> {
                     });
                 }
             }
+            let _ = windows::Win32::Foundation::CloseHandle(process_handle);
         }
 
         BOOL(1)
@@ -182,47 +183,68 @@ pub fn enrich_scene_graph_taskbar(graph: &mut SceneGraph) {
 pub fn enrich_scene_graph_with_apps(graph: &mut SceneGraph, running_apps: &[AppInfo]) {
     let vh = graph.viewport.height;
     let taskbar_top = get_taskbar_rect()
-        .map(|r| r.top as u32)
-        .unwrap_or_else(|| vh.saturating_sub(60));
+        .map(|r| r.top)
+        .unwrap_or_else(|| vh.saturating_sub(60) as i32);
 
-    // First, collect references or pointers to all taskbar nodes to sort and enrich them
+    // First, collect child-index paths of all taskbar nodes to sort and enrich them
     enrich_tree(&mut graph.root, taskbar_top, running_apps);
 }
 
-fn enrich_tree(root: &mut SceneNode, taskbar_top: u32, running_apps: &[AppInfo]) {
+/// Taskbar slot predicates. A single definition is shared by classification
+/// and collection so the two passes can never disagree: a 60..150px node used
+/// to count as Search in one pass (`x1 in 50..=100`) but not the other
+/// (`x1 >= 50 && x2 <= 100`), dropping it from both treatments.
+fn is_start_slot(x1: i32) -> bool {
+    x1 < 50
+}
+
+fn is_search_slot(x1: i32, x2: i32) -> bool {
+    x1 >= 50 && x2 <= 100
+}
+
+fn enrich_tree(root: &mut SceneNode, taskbar_top: i32, running_apps: &[AppInfo]) {
     // 1. Traverse and classify static taskbar buttons (Start, Search)
     classify_static_taskbar_nodes(root, taskbar_top);
 
-    // 2. Collect all unlabelled taskbar app icon / interactive nodes
-    let mut app_nodes: Vec<*mut SceneNode> = Vec::new();
-    collect_unlabelled_app_nodes(root, taskbar_top, &mut app_nodes);
+    // 2. Collect child-index paths (never raw pointers) of unlabelled taskbar
+    // app icon / interactive nodes, sorted left-to-right for app assignment.
+    let mut paths: Vec<(i32, Vec<usize>)> = Vec::new();
+    collect_unlabelled_app_paths(root, taskbar_top, &mut Vec::new(), &mut paths);
+    paths.sort_by_key(|(x1, _)| *x1);
 
-    // 3. Sort horizontally (left-to-right by x1 coordinate)
-    app_nodes.sort_by_key(|ptr| unsafe { (**ptr).bounds[0] });
+    // 3. Assign running applications in sequence
+    for (idx, (_, path)) in paths.iter().enumerate() {
+        if let Some(node) = get_node_mut(root, path) {
+            node.node_type = NodeType::Icon;
+            node.interactable = Some(true);
 
-    // 4. Assign running applications in sequence
-    for (idx, ptr) in app_nodes.into_iter().enumerate() {
-        let node = unsafe { &mut *ptr };
-        node.node_type = NodeType::Icon;
-        node.interactable = Some(true);
-
-        if idx < running_apps.len() && node.label.is_none() {
-            node.label = Some(running_apps[idx].app_name.clone());
+            if idx < running_apps.len() && node.label.is_none() {
+                node.label = Some(running_apps[idx].app_name.clone());
+            }
         }
     }
 }
 
-fn classify_static_taskbar_nodes(node: &mut SceneNode, taskbar_top: u32) {
+/// Resolve a child-index path (as collected above) back to a mutable node.
+fn get_node_mut<'a>(root: &'a mut SceneNode, path: &[usize]) -> Option<&'a mut SceneNode> {
+    let mut node = root;
+    for &i in path {
+        node = node.children.get_mut(i)?;
+    }
+    Some(node)
+}
+
+fn classify_static_taskbar_nodes(node: &mut SceneNode, taskbar_top: i32) {
     let [x1, y1, x2, y2] = node.bounds;
     let is_taskbar = y1 >= taskbar_top || y2 >= taskbar_top;
 
     if is_taskbar {
         if node.node_type == NodeType::Icon || node.node_type == NodeType::Container || node.node_type == NodeType::Button {
-            if x1 < 50 && node.label.is_none() {
+            if is_start_slot(x1) && node.label.is_none() {
                 node.node_type = NodeType::Icon;
                 node.label = Some("Start".to_string());
                 node.interactable = Some(true);
-            } else if x1 >= 50 && x2 <= 100 && node.label.is_none() {
+            } else if is_search_slot(x1, x2) && node.label.is_none() {
                 node.node_type = NodeType::Icon;
                 node.label = Some("Search".to_string());
                 node.interactable = Some(true);
@@ -237,29 +259,32 @@ fn classify_static_taskbar_nodes(node: &mut SceneNode, taskbar_top: u32) {
     }
 }
 
-fn collect_unlabelled_app_nodes(
-    node: &mut SceneNode,
-    taskbar_top: u32,
-    collected: &mut Vec<*mut SceneNode>,
+fn collect_unlabelled_app_paths(
+    node: &SceneNode,
+    taskbar_top: i32,
+    path: &mut Vec<usize>,
+    out: &mut Vec<(i32, Vec<usize>)>,
 ) {
-    let [x1, y1, _x2, y2] = node.bounds;
+    let [x1, y1, x2, y2] = node.bounds;
     let is_taskbar = y1 >= taskbar_top || y2 >= taskbar_top;
 
     if is_taskbar {
         // App icon candidates: taskbar items not already labeled as Start or Search
-        let is_start = node.label.as_deref() == Some("Start") || (x1 < 50 && node.label.is_none());
-        let is_search = node.label.as_deref() == Some("Search") || (x1 >= 50 && x1 <= 100 && node.label.is_none());
+        let is_start = node.label.as_deref() == Some("Start") || (is_start_slot(x1) && node.label.is_none());
+        let is_search = node.label.as_deref() == Some("Search") || (is_search_slot(x1, x2) && node.label.is_none());
 
         if !is_start && !is_search {
             if node.node_type == NodeType::Icon
                 || (node.node_type == NodeType::Container && node.children.is_empty())
             {
-                collected.push(node as *mut SceneNode);
+                out.push((x1, path.clone()));
             }
         }
     }
 
-    for child in &mut node.children {
-        collect_unlabelled_app_nodes(child, taskbar_top, collected);
+    for (i, child) in node.children.iter().enumerate() {
+        path.push(i);
+        collect_unlabelled_app_paths(child, taskbar_top, path, out);
+        path.pop();
     }
 }

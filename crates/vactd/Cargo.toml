@@ -13,15 +13,16 @@ path = "src/lib.rs"
 name = "vactd"
 path = "src/main.rs"
 
+[features]
+default = []
+debug-dump = ["dep:image"]
+
 [dependencies]
 log.workspace        = true
 env_logger.workspace = true
 ctrlc.workspace      = true
 windows.workspace    = true
-image.workspace      = true
-wgpu.workspace       = true
-pollster.workspace   = true
-bytemuck.workspace   = true
+image = { workspace = true, optional = true }
 vact-core = { path = "../vact-core" }
 vact-protocol = { path = "../vact-protocol" }
 serde.workspace    = true

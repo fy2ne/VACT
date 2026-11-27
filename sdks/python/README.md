@@ -5,11 +5,9 @@
 [![PyPI version](https://img.shields.io/badge/pypi-v0.1.0-blue.svg)](https://pypi.org/project/vact/)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-brightgreen.svg)](https://python.org)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](https://opensource.org/licenses/Apache-2.0)
-[![Built with Google Cloud AI](https://img.shields.io/badge/Google%20Cloud-Vertex%20AI%20%26%20Gemini-4285F4?logo=google-cloud&logoColor=white)](https://cloud.google.com/vertex-ai)
-
 **Sub-Pixel Vector Scene Graphs & Direct3D11 Hardware Action Dispatch for Autonomous AI Agents**
 
-*Built for the Google Cloud Agentic AI Hackathon 2026 by fy2ne ([@fy2ne](https://github.com/fy2ne)).*
+*Built by fy2ne ([@fy2ne](https://github.com/fy2ne)).*
 
 </div>
 
@@ -18,74 +16,85 @@
 ## ⚡ Installation
 
 ```bash
-pip install vact
+pip install vact pywin32
 ```
+
+(`pywin32` carries the named-pipe transport and only installs on Windows —
+the daemon is a Win32 service.)
 
 ---
 
-## 🚀 Quickstart: Google Gemini 2.5 Flash Agent
+## 🚀 Quickstart: Offline Needle Agent
 
 ```python
-import os
 import json
 from vact import VactClient
-from google import genai
 
 # 1. Connect to VACT 60 FPS Sub-Pixel Vector Engine
-client = VactClient().connect()
-scene = client.get_scene()
+# (raises ConnectionError if the daemon isn't running — never fakes it)
+with VactClient() as client:
+    scene = client.get_scene()
 
-print(f"Active Foreground Window: {scene.active_window}")
-print(f"Root Viewport: {scene.viewport.width}x{scene.viewport.height}")
+    print(f"Active Foreground Window: {scene.active_window}")
+    print(f"Root Viewport: {scene.viewport.width}x{scene.viewport.height}")
 
-# 2. Query Google Gemini 2.5 Flash with the Compact Vector AST
-gemini = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
+    # 2. Query Needle Local with the Compact Vector AST
+    # (point this at your Needle sidecar or any compatible endpoint)
+    import urllib.request
 
-prompt = f"""
-You are an autonomous GUI agent.
-Active Window: {scene.active_window}
-User Mission: Open Notepad and write 'Automated via Google Gemini 2.5 Flash + VACT'
+    prompt = f"""
+    You are an autonomous GUI agent.
+    Active Window: {scene.active_window}
+    User Mission: Open Notepad and write 'Automated via VACT'
 
-Return JSON: {{"action": "CLICK" | "TYPE" | "KEY", "target_id": <int>, "text": "<string>"}}
-"""
+    Return JSON: {{"action": "CLICK" | "TYPE" | "KEY", "target_id": <int>, "text": "<string>"}}
+    """
 
-response = gemini.models.generate_content(
-    model="gemini-2.5-flash",
-    contents=prompt
-)
-action = json.loads(response.text)
+    req = urllib.request.Request(
+        "http://127.0.0.1:8765/complete",
+        data=json.dumps({"query": prompt}).encode(),
+        headers={"Content-Type": "application/json"}
+    )
+    with urllib.request.urlopen(req) as resp:
+        action = json.loads(resp.read())
 
-# 3. Dispatch Physical Hardware Action (Zero-Vision Overhead)
-if action["action"] == "CLICK":
-    client.click(action["target_id"])
-elif action["action"] == "TYPE":
-    client.type_text(action["target_id"], action.get("text", ""))
+    # 3. Dispatch Physical Hardware Action (Zero-Vision Overhead)
+    # (raises TimeoutError if the daemon never answers — never fakes ok=True)
+    if action["action"] == "CLICK":
+        result = client.click(action["target_id"])
+    elif action["action"] == "TYPE":
+        result = client.type_text(action["target_id"], action.get("text", ""))
+    else:
+        raise ValueError(f"Unsupported action: {action['action']}")
 
-print("✅ Action dispatched via VACT 60 FPS Bus!")
+    print(f"✅ Dispatched via VACT 60 FPS Bus! ok={result.ok} route={result.route} error={result.error}")
 ```
+
+> **Scope note:** this client is snapshot-only — `get_scene()` returns the
+> latest full `SNAPSHOT` and skips per-frame `DIFF`s. For live diff-merged
+> state, use the TypeScript SDK.
 
 ---
 
 ## 🏛️ Architecture
 
 ```
-                                  ┌───────────────────────────┐
-                                  │   Google Cloud Vertex AI  │
-                                  │   or Google AI Studio     │
-                                  │   (Gemini 2.5 Flash/Pro)  │
-                                  └─────────────▲─────────────┘
+                                   ┌───────────────────────────┐
+                                   │   Your LLM Backend        │
+                                   │   (Needle Local, etc.)    │
+                                   └─────────────▲─────────────┘
                                                 │ Compact Vector AST
                                                 │ (<300 tokens / frame)
                                   ┌─────────────▼─────────────┐
                                   │      VACT Python SDK      │
                                   │       `vact-python`       │
                                   └─────────────▲─────────────┘
-                                                │ \\.\pipe\vact-ipc
-                                                │ (Named Pipe / 60 FPS)
+                                                 │ \\.\pipe\VACT
+                                                 │ (Named Pipe / 60 FPS)
 ┌───────────────────────────────────────────────▼───────────────────────────────────────────────┐
 │                                       vactd Rust Daemon                                       │
 │  ┌──────────────────────┐   ┌─────────────────────────────┐   ┌────────────────────────────┐  │
-│  │ D3D11 GPU Bilateral  │ ➜ │  CCL Watershed Vectorizer   │ ➜ │ Hardware Action Dispatcher │  │
+ │  │ D3D11 GPU Bilateral  │ ➜ │  CCL Vectorizer (CPU)       │ ➜ │ Hardware Action Dispatcher │  │
 │  │ (0.8ms Shader Pass)  │   │  (Incremental Delta DAG)    │   │ (SendInput Sub-Pixel Synced│  │
 │  └──────────────────────┘   └─────────────────────────────┘   └────────────────────────────┘  │
 └───────────────────────────────────────────────────────────────────────────────────────────────┘

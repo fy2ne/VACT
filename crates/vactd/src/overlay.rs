@@ -7,7 +7,7 @@
 //!   • Input Fields: Glowing Spring Green hitboxes with blinking/solid cursor carets
 //!   • Text Blocks: Subtle baseline underlines (NO messy boxes around every single word!)
 //!   • Taskbar Apps: Radiant Gold hitboxes with launcher tags
-//! - 📊 Minecraft F3 Dual-Column Telemetry (Direct3D 11.4 / GPU Shaders / Google Vertex AI / DAG deltas)
+//! - 📊 F3 Dual-Column Telemetry (Direct3D 11.4 / GPU Shaders / Vector DAG deltas)
 //! - 🎯 Dynamic AI Action Shockwave Ripples upon action execution
 //!
 //! Excluded from DXGI Desktop Duplication capture via `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)`
@@ -30,17 +30,17 @@ use windows::{
         Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
         Graphics::Gdi::{
             BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreatePen,
-            CreateSolidBrush, DeleteDC, DeleteObject, Ellipse, EndPaint, FillRect,
+            DeleteDC, DeleteObject, Ellipse, EndPaint, FillRect,
             GetStockObject, InvalidateRect, MoveToEx, LineTo, SelectObject, SetBkMode,
-            SetTextColor, TextOutW, BLACK_BRUSH, HBRUSH, HDC, HOLLOW_BRUSH, PAINTSTRUCT,
+            UpdateWindow, BLACK_BRUSH, HBRUSH, HDC, HOLLOW_BRUSH, HPEN, PAINTSTRUCT,
             PS_DOT, PS_SOLID, SRCCOPY, TRANSPARENT,
         },
         UI::WindowsAndMessaging::{
             CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos,
             GetSystemMetrics, PeekMessageW, PostQuitMessage, RegisterClassW,
-            SetLayeredWindowAttributes, SetWindowDisplayAffinity, SetWindowPos, ShowWindow,
-            HWND_TOPMOST, LWA_COLORKEY, PM_REMOVE, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE,
-            SWP_NOMOVE, SWP_NOSIZE, SW_SHOWNA, WDA_EXCLUDEFROMCAPTURE, WM_DESTROY, WM_ERASEBKGND,
+            SetLayeredWindowAttributes, SetWindowPos, ShowWindow, TranslateMessage,
+            HWND_TOPMOST, LWA_COLORKEY, PM_REMOVE, SM_CXSCREEN, SM_CYSCREEN,
+            SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_SHOWNA, WM_DESTROY, WM_ERASEBKGND,
             WM_PAINT, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
             WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
         },
@@ -151,10 +151,7 @@ unsafe extern "system" fn overlay_wndproc(
             // 4. Render Dynamic AI Action Shockwaves
             draw_click_shockwaves(mem_dc);
 
-            // 5. Render Minecraft F3 Telemetry HUD (Left & Right columns)
-            draw_minecraft_f3_hud(mem_dc, sw, sh);
-
-            // 6. Fast atomic BitBlt memory buffer to screen
+            // 5. Fast atomic BitBlt memory buffer to screen
             let _ = BitBlt(hdc, 0, 0, sw, sh, Some(mem_dc), 0, 0, SRCCOPY);
 
             // 7. Cleanup GDI resources
@@ -173,45 +170,54 @@ unsafe extern "system" fn overlay_wndproc(
     }
 }
 
-/// Helper: Render UTF-16 text with GDI
-unsafe fn draw_text_gdi(hdc: HDC, x: i32, y: i32, text: &str, color: COLORREF) {
-    SetTextColor(hdc, color);
-    let wide: Vec<u16> = text.encode_utf16().collect();
-    let _ = TextOutW(hdc, x, y, &wide);
+/// Helper: Draw sci-fi corner brackets around a rectangular bounding box
+unsafe fn draw_corner_brackets(hdc: HDC, left: i32, top: i32, right: i32, bottom: i32, corner_len: i32, pen: HPEN) {
+    let old_pen = SelectObject(hdc, pen.into());
+    let cl = corner_len.min((right - left) / 3).min((bottom - top) / 3).max(3);
+
+    // Top-Left ┌
+    let _ = MoveToEx(hdc, left, top + cl, None);
+    let _ = LineTo(hdc, left, top);
+    let _ = LineTo(hdc, left + cl, top);
+
+    // Top-Right ┐
+    let _ = MoveToEx(hdc, right - cl, top, None);
+    let _ = LineTo(hdc, right, top);
+    let _ = LineTo(hdc, right, top + cl);
+
+    // Bottom-Left └
+    let _ = MoveToEx(hdc, left, bottom - cl, None);
+    let _ = LineTo(hdc, left, bottom);
+    let _ = LineTo(hdc, left + cl, bottom);
+
+    // Bottom-Right ┘
+    let _ = MoveToEx(hdc, right - cl, bottom, None);
+    let _ = LineTo(hdc, right, bottom);
+    let _ = LineTo(hdc, right, bottom - cl);
+
+    SelectObject(hdc, old_pen);
 }
 
-/// Helper: Draw a solid dark background card behind telemetry and badges
-unsafe fn draw_dark_card(hdc: HDC, x: i32, y: i32, w: i32, h: i32, border_color: COLORREF) {
-    let rect = RECT {
-        left: x,
-        top: y,
-        right: x + w,
-        bottom: y + h,
-    };
+/// Helper: Draw a precision targeting crosshair (+)
+unsafe fn draw_crosshair(hdc: HDC, cx: i32, cy: i32, arm_len: i32, pen: HPEN) {
+    let old_pen = SelectObject(hdc, pen.into());
 
-    let brush = CreateSolidBrush(COLORREF(0x000C0C0C));
-    FillRect(hdc, &rect, brush);
-    let _ = DeleteObject(brush.into());
+    let _ = MoveToEx(hdc, cx - arm_len, cy, None);
+    let _ = LineTo(hdc, cx + arm_len + 1, cy);
+    let _ = MoveToEx(hdc, cx, cy - arm_len, None);
+    let _ = LineTo(hdc, cx, cy + arm_len + 1);
 
-    let border_pen = CreatePen(PS_SOLID, 1, border_color);
-    let old_pen = SelectObject(hdc, border_pen.into());
-    let hollow_brush: HBRUSH = HBRUSH(GetStockObject(HOLLOW_BRUSH).0);
-    let old_brush = SelectObject(hdc, hollow_brush.into());
-
-    let _ = windows::Win32::Graphics::Gdi::Rectangle(hdc, rect.left, rect.top, rect.right, rect.bottom);
-
-    SelectObject(hdc, old_brush);
     SelectObject(hdc, old_pen);
-    let _ = DeleteObject(border_pen.into());
 }
 
 /// 🟩 1. Render Minecraft F3+G Chunk Grid Matrix (160px chunks)
 unsafe fn draw_minecraft_f3g_chunk_grid(mem_dc: HDC, sw: i32, sh: i32) {
     let chunk_size = 160;
-    let grid_pen = CreatePen(PS_DOT, 1, COLORREF(0x002A241C)); // Subtle dark amber/slate grid
+
+    // Primary chunk boundaries (Minecraft F3+G bold radiant gold lines)
+    let grid_pen = CreatePen(PS_SOLID, 1, COLORREF(0x0000D7FF));
     let old_pen = SelectObject(mem_dc, grid_pen.into());
 
-    // Vertical chunk lines
     let mut x = chunk_size;
     while x < sw {
         let _ = MoveToEx(mem_dc, x, 0, None);
@@ -219,7 +225,6 @@ unsafe fn draw_minecraft_f3g_chunk_grid(mem_dc: HDC, sw: i32, sh: i32) {
         x += chunk_size;
     }
 
-    // Horizontal chunk lines
     let mut y = chunk_size;
     while y < sh {
         let _ = MoveToEx(mem_dc, 0, y, None);
@@ -230,39 +235,61 @@ unsafe fn draw_minecraft_f3g_chunk_grid(mem_dc: HDC, sw: i32, sh: i32) {
     SelectObject(mem_dc, old_pen);
     let _ = DeleteObject(grid_pen.into());
 
-    // Cursor current chunk highlight (Minecraft F3+G active chunk)
+    // Coordinate crosshairs at every chunk grid intersection (+) in vibrant cyan
+    let cross_pen = CreatePen(PS_SOLID, 1, COLORREF(0x00FFFF00));
+    let mut ix = chunk_size;
+    while ix < sw {
+        let mut iy = chunk_size;
+        while iy < sh {
+            draw_crosshair(mem_dc, ix, iy, 4, cross_pen);
+            iy += chunk_size;
+        }
+        ix += chunk_size;
+    }
+    let _ = DeleteObject(cross_pen.into());
+
+    // Cursor active chunk lock (Minecraft F3+G player chunk)
     let mut cursor = POINT::default();
     if GetCursorPos(&mut cursor).is_ok() {
         let cx = (cursor.x / chunk_size) * chunk_size;
         let cy = (cursor.y / chunk_size) * chunk_size;
+        let cr = (cx + chunk_size).min(sw);
+        let cb = (cy + chunk_size).min(sh);
 
-        let chunk_hl_pen = CreatePen(PS_SOLID, 1, COLORREF(0x004A3B2A));
-        let old_pen = SelectObject(mem_dc, chunk_hl_pen.into());
+        // 1. Neon Radiant Gold active chunk boundary (2px)
+        let chunk_pen = CreatePen(PS_SOLID, 2, COLORREF(0x0000FFFF)); // Bright Yellow
         let hollow_brush: HBRUSH = HBRUSH(GetStockObject(HOLLOW_BRUSH).0);
         let old_brush = SelectObject(mem_dc, hollow_brush.into());
+        let old_pen = SelectObject(mem_dc, chunk_pen.into());
 
-        let _ = windows::Win32::Graphics::Gdi::Rectangle(
-            mem_dc,
-            cx,
-            cy,
-            (cx + chunk_size).min(sw),
-            (cy + chunk_size).min(sh),
-        );
+        let _ = windows::Win32::Graphics::Gdi::Rectangle(mem_dc, cx, cy, cr, cb);
+
+        SelectObject(mem_dc, old_pen);
+        let _ = DeleteObject(chunk_pen.into());
+
+        // 2. Heavy Sci-Fi Corner Brackets on active chunk
+        let bracket_pen = CreatePen(PS_SOLID, 2, COLORREF(0x0000D7FF));
+        draw_corner_brackets(mem_dc, cx, cy, cr, cb, 14, bracket_pen);
+        let _ = DeleteObject(bracket_pen.into());
+
+        // 3. Minecraft F3+G Red sub-chunk center crosshair
+        let center_x = cx + chunk_size / 2;
+        let center_y = cy + chunk_size / 2;
+        let red_cross_pen = CreatePen(PS_SOLID, 2, COLORREF(0x000000FF)); // Bright Red
+        draw_crosshair(mem_dc, center_x, center_y, 8, red_cross_pen);
+        let _ = DeleteObject(red_cross_pen.into());
 
         SelectObject(mem_dc, old_brush);
-        SelectObject(mem_dc, old_pen);
-        let _ = DeleteObject(chunk_hl_pen.into());
-
-        // Draw chunk coordinate label at the top-left of active cursor chunk
-        let chunk_coord = format!("[Chunk: {}, {}]", cursor.x / chunk_size, cursor.y / chunk_size);
-        draw_text_gdi(mem_dc, cx + 4, cy + 4, &chunk_coord, COLORREF(0x00605040));
     }
 }
 
-/// 📦 2. Render Minecraft F3+B Entity Hitboxes by Component Type
+/// 📦 2. Render Minecraft F3+B Entity Hitboxes by Component Type (100% Text-Free Sci-Fi Wireframes)
 unsafe fn draw_component_hitboxes(mem_dc: HDC, sw: i32, sh: i32) {
-    let nodes = OVERLAY_NODES.lock().unwrap().clone();
-    let taskbar_top = (sh - 65).max(0) as u32;
+    let nodes = OVERLAY_NODES.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let taskbar_top = (sh as u32).saturating_sub(65);
+
+    let hollow_brush: HBRUSH = HBRUSH(GetStockObject(HOLLOW_BRUSH).0);
+    let old_brush = SelectObject(mem_dc, hollow_brush.into());
 
     for node in nodes.iter() {
         let [x1, y1, x2, y2] = node.bounds;
@@ -281,10 +308,10 @@ unsafe fn draw_component_hitboxes(mem_dc: HDC, sw: i32, sh: i32) {
             bottom: y2 as i32,
         };
 
-        // ── TYPE 1: TEXT ELEMENTS (NO BOX CLUTTER! Clean baseline underline only) ──
+        // ── TYPE 1: TEXT ELEMENTS (Clean, minimal dotted violet baseline underline) ──
         if node.node_type == NodeType::Text && !is_taskbar {
             if w >= 40 {
-                let underline_pen = CreatePen(PS_DOT, 1, COLORREF(0x008060A0)); // Soft Violet underline
+                let underline_pen = CreatePen(PS_DOT, 1, COLORREF(0x008060A0)); // Soft Violet
                 let old_pen = SelectObject(mem_dc, underline_pen.into());
 
                 let _ = MoveToEx(mem_dc, rect.left, rect.bottom, None);
@@ -296,147 +323,129 @@ unsafe fn draw_component_hitboxes(mem_dc: HDC, sw: i32, sh: i32) {
             continue;
         }
 
-        // ── TYPE 2: BUTTONS & INTERACTIVE CONTROLS (Minecraft Entity Hitbox) ──
+        // ── TYPE 2: BUTTONS & INTERACTIVE CONTROLS (Neon Cyan Sci-Fi Brackets + F3+B Ray) ──
         if (node.node_type == NodeType::Button || node.node_type == NodeType::Icon) && !is_taskbar {
-            let color = COLORREF(0x00FFFF00); // Neon Cyan Hitbox
+            let cyan_color = COLORREF(0x00FFFF00); // Neon Cyan
 
-            // 1. Crisp wireframe bounding box with 4 corner vertices
-            let box_pen = CreatePen(PS_SOLID, 1, color);
+            // 1. Subtle 1px bounding wireframe
+            let box_pen = CreatePen(PS_SOLID, 1, COLORREF(0x00665500)); // Darker cyan outline
             let old_pen = SelectObject(mem_dc, box_pen.into());
-            let hollow_brush: HBRUSH = HBRUSH(GetStockObject(HOLLOW_BRUSH).0);
-            let old_brush = SelectObject(mem_dc, hollow_brush.into());
-
             let _ = windows::Win32::Graphics::Gdi::Rectangle(mem_dc, rect.left, rect.top, rect.right, rect.bottom);
+            SelectObject(mem_dc, old_pen);
+            let _ = DeleteObject(box_pen.into());
 
-            // 2. Minecraft Eye-Facing Blue Vector Line originating from center
+            // 2. Sharp 2px corner brackets
+            let bracket_pen = CreatePen(PS_SOLID, 2, cyan_color);
+            draw_corner_brackets(mem_dc, rect.left, rect.top, rect.right, rect.bottom, 7, bracket_pen);
+            let _ = DeleteObject(bracket_pen.into());
+
+            // 3. Center Target Crosshair & Subpixel reticle
             let cx = rect.left + w / 2;
             let cy = rect.top + h / 2;
-            let eye_pen = CreatePen(PS_SOLID, 2, COLORREF(0x00FF8000)); // Deep Blue/Cyan ray
-            let _ = SelectObject(mem_dc, eye_pen.into());
+            let reticle_pen = CreatePen(PS_SOLID, 1, cyan_color);
+            draw_crosshair(mem_dc, cx, cy, 3, reticle_pen);
+            let _ = DeleteObject(reticle_pen.into());
+
+            // 4. Minecraft F3+B Eye-Facing Directional Vector Line
+            let ray_pen = CreatePen(PS_SOLID, 2, COLORREF(0x00FF8000)); // Electric Sky Blue ray
+            let old_pen = SelectObject(mem_dc, ray_pen.into());
             let _ = MoveToEx(mem_dc, cx, cy, None);
             let _ = LineTo(mem_dc, cx, (cy - 12).max(rect.top - 6));
-
-            // 3. Center crosshair point dot
-            let _ = Ellipse(mem_dc, cx - 2, cy - 2, cx + 3, cy + 3);
-
-            SelectObject(mem_dc, old_brush);
             SelectObject(mem_dc, old_pen);
-            let _ = DeleteObject(eye_pen.into());
-            let _ = DeleteObject(box_pen.into());
+            let _ = DeleteObject(ray_pen.into());
 
-            // 4. Sleek dark badge tag
-            let color_suffix = if let Some(ref col) = node.color {
-                if col != "gray" && col != "dark_gray" && col != "black" && col != "white" && col != "light_gray" {
-                    format!(" • {}", col.to_uppercase())
-                } else {
-                    String::new()
-                }
-            } else {
-                String::new()
-            };
+            // 5. Sci-fi edge notch ticks
+            let tick_pen = CreatePen(PS_SOLID, 1, cyan_color);
+            let old_pen = SelectObject(mem_dc, tick_pen.into());
+            let _ = MoveToEx(mem_dc, rect.left, cy, None);
+            let _ = LineTo(mem_dc, rect.left + 3, cy);
+            let _ = MoveToEx(mem_dc, rect.right - 3, cy, None);
+            let _ = LineTo(mem_dc, rect.right, cy);
+            SelectObject(mem_dc, old_pen);
+            let _ = DeleteObject(tick_pen.into());
 
-            let tag = if let Some(ref lbl) = node.label {
-                if !lbl.trim().is_empty() {
-                    format!("[#{} BTN: \"{}\"{}]", node.id, lbl, color_suffix)
-                } else {
-                    format!("[#{} BTN{}]", node.id, color_suffix)
-                }
-            } else {
-                format!("[#{} BTN{}]", node.id, color_suffix)
-            };
-
-            let badge_y = (rect.top - 15).max(4);
-            draw_dark_card(mem_dc, rect.left, badge_y, (tag.len() as i32 * 7) + 8, 14, color);
-            draw_text_gdi(mem_dc, rect.left + 4, badge_y + 1, &tag, color);
             continue;
         }
 
-        // ── TYPE 3: INPUT FIELDS (Glowing Spring Green + Cursor Caret) ──
+        // ── TYPE 3: INPUT FIELDS (Electric Spring Green Wireframe + Cursor Bar) ──
         if node.node_type == NodeType::InputField && !is_taskbar {
-            let color = COLORREF(0x0000FF7F); // Spring Green
+            let green_color = COLORREF(0x0000FF7F); // Spring Green
 
-            let box_pen = CreatePen(PS_SOLID, 2, color);
+            // 1. Subtle bounding wireframe
+            let box_pen = CreatePen(PS_SOLID, 1, COLORREF(0x00006633));
             let old_pen = SelectObject(mem_dc, box_pen.into());
-            let hollow_brush: HBRUSH = HBRUSH(GetStockObject(HOLLOW_BRUSH).0);
-            let old_brush = SelectObject(mem_dc, hollow_brush.into());
-
             let _ = windows::Win32::Graphics::Gdi::Rectangle(mem_dc, rect.left, rect.top, rect.right, rect.bottom);
+            SelectObject(mem_dc, old_pen);
+            let _ = DeleteObject(box_pen.into());
 
-            // Draw vertical blinking/solid cursor caret line on left edge
+            // 2. Solid 2px Corner brackets
+            let bracket_pen = CreatePen(PS_SOLID, 2, green_color);
+            draw_corner_brackets(mem_dc, rect.left, rect.top, rect.right, rect.bottom, 8, bracket_pen);
+            let _ = DeleteObject(bracket_pen.into());
+
+            // 3. Text Caret Insertion Indicator (vertical 2px green bar at text start)
             let caret_x = rect.left + 6;
+            let caret_pen = CreatePen(PS_SOLID, 2, green_color);
+            let old_pen = SelectObject(mem_dc, caret_pen.into());
             let _ = MoveToEx(mem_dc, caret_x, rect.top + 3, None);
             let _ = LineTo(mem_dc, caret_x, rect.bottom - 3);
-
-            SelectObject(mem_dc, old_brush);
             SelectObject(mem_dc, old_pen);
-            let _ = DeleteObject(box_pen.into());
+            let _ = DeleteObject(caret_pen.into());
 
-            let tag = if let Some(ref lbl) = node.label {
-                format!("[#{} INPUT: \"{}\"]", node.id, lbl)
-            } else {
-                format!("[#{} INPUT]", node.id)
-            };
-
-            let badge_y = (rect.top - 15).max(4);
-            draw_dark_card(mem_dc, rect.left, badge_y, (tag.len() as i32 * 7) + 8, 14, color);
-            draw_text_gdi(mem_dc, rect.left + 4, badge_y + 1, &tag, color);
             continue;
         }
 
-        // ── TYPE 4: TASKBAR APPS & CONTROLS (Radiant Gold) ──
+        // ── TYPE 4: TASKBAR APPS & SYSTEM CONTROLS (Radiant Gold Reticles) ──
         if is_taskbar {
-            let color = COLORREF(0x0000D7FF); // Radiant Gold
+            let gold_color = COLORREF(0x0000D7FF); // Radiant Gold
 
-            let box_pen = CreatePen(PS_SOLID, 2, color);
-            let old_pen = SelectObject(mem_dc, box_pen.into());
-            let hollow_brush: HBRUSH = HBRUSH(GetStockObject(HOLLOW_BRUSH).0);
-            let old_brush = SelectObject(mem_dc, hollow_brush.into());
-
-            let _ = windows::Win32::Graphics::Gdi::Rectangle(mem_dc, rect.left, rect.top, rect.right, rect.bottom);
-
-            SelectObject(mem_dc, old_brush);
+            // 1. Bottom active dock anchor line (2px)
+            let dock_pen = CreatePen(PS_SOLID, 2, gold_color);
+            let old_pen = SelectObject(mem_dc, dock_pen.into());
+            let _ = MoveToEx(mem_dc, rect.left, rect.bottom, None);
+            let _ = LineTo(mem_dc, rect.right, rect.bottom);
             SelectObject(mem_dc, old_pen);
-            let _ = DeleteObject(box_pen.into());
+            let _ = DeleteObject(dock_pen.into());
 
-            let tag = if let Some(ref lbl) = node.label {
-                format!("[#{} APP: \"{}\"]", node.id, lbl)
-            } else {
-                format!("[#{} APP]", node.id)
-            };
+            // 2. Corner brackets on top edge
+            let bracket_pen = CreatePen(PS_SOLID, 1, gold_color);
+            draw_corner_brackets(mem_dc, rect.left, rect.top, rect.right, rect.bottom, 5, bracket_pen);
+            let _ = DeleteObject(bracket_pen.into());
 
-            let badge_y = (rect.top - 15).max(4);
-            draw_dark_card(mem_dc, rect.left, badge_y, (tag.len() as i32 * 7) + 8, 14, color);
-            draw_text_gdi(mem_dc, rect.left + 4, badge_y + 1, &tag, color);
+            // 3. Center target crosshair
+            let cx = rect.left + w / 2;
+            let cy = rect.top + h / 2;
+            let cross_pen = CreatePen(PS_SOLID, 1, gold_color);
+            draw_crosshair(mem_dc, cx, cy, 3, cross_pen);
+            let _ = DeleteObject(cross_pen.into());
+
             continue;
         }
 
-        // ── TYPE 5: GENERIC INTERACTIVE CONTAINER / REGION ──
-        let color = COLORREF(0x00C080FF); // Soft Violet
-        let box_pen = CreatePen(PS_SOLID, 1, color);
-        let old_pen = SelectObject(mem_dc, box_pen.into());
-        let hollow_brush: HBRUSH = HBRUSH(GetStockObject(HOLLOW_BRUSH).0);
-        let old_brush = SelectObject(mem_dc, hollow_brush.into());
-
-        let _ = windows::Win32::Graphics::Gdi::Rectangle(mem_dc, rect.left, rect.top, rect.right, rect.bottom);
-
-        SelectObject(mem_dc, old_brush);
-        SelectObject(mem_dc, old_pen);
-        let _ = DeleteObject(box_pen.into());
+        // ── TYPE 5: GENERIC INTERACTIVE CONTAINERS (Subtle Violet Corner Brackets) ──
+        let container_pen = CreatePen(PS_SOLID, 1, COLORREF(0x00805090));
+        draw_corner_brackets(mem_dc, rect.left, rect.top, rect.right, rect.bottom, 5, container_pen);
+        let _ = DeleteObject(container_pen.into());
     }
+
+    SelectObject(mem_dc, old_brush);
 }
 
-/// ⚡ 3. Render Dynamic AI Action Shockwave Pulses
+/// ⚡ 3. Render Dynamic AI Action Shockwave Pulses (Pure Sci-Fi Geometry)
 unsafe fn draw_click_shockwaves(mem_dc: HDC) {
     let now = Instant::now();
-    let mut clicks = OVERLAY_CLICKS.lock().unwrap();
+    let mut clicks = OVERLAY_CLICKS.lock().unwrap_or_else(|e| e.into_inner());
 
     clicks.retain(|c| now.duration_since(c.timestamp).as_millis() < 650);
+
+    let hollow_brush: HBRUSH = HBRUSH(GetStockObject(HOLLOW_BRUSH).0);
+    let old_brush = SelectObject(mem_dc, hollow_brush.into());
 
     for c in clicks.iter() {
         let elapsed_ms = now.duration_since(c.timestamp).as_millis() as f32;
         let progress = (elapsed_ms / 650.0).clamp(0.0, 1.0);
 
-        let radius = (14.0 + 42.0 * progress) as i32;
+        let radius = (12.0 + 44.0 * progress) as i32;
         let x = c.x as i32;
         let y = c.y as i32;
 
@@ -445,92 +454,43 @@ unsafe fn draw_click_shockwaves(mem_dc: HDC) {
         } else if progress < 0.7 {
             COLORREF(0x00FFFF00) // Cyan
         } else {
-            COLORREF(0x00C040FF) // Magenta
+            COLORREF(0x00C040FF) // Laser Magenta
         };
 
+        // 1. Concentric shockwave rings
         let pen = CreatePen(PS_SOLID, 2, ring_color);
         let old_pen = SelectObject(mem_dc, pen.into());
-        let hollow_brush: HBRUSH = HBRUSH(GetStockObject(HOLLOW_BRUSH).0);
-        let old_brush = SelectObject(mem_dc, hollow_brush.into());
 
-        // Concentric target shockwave circles
         let _ = Ellipse(mem_dc, x - radius, y - radius, x + radius, y + radius);
-        let _ = Ellipse(mem_dc, x - radius / 2, y - radius / 2, x + radius / 2, y + radius / 2);
+        if radius > 14 {
+            let inner_r = radius / 2;
+            let _ = Ellipse(mem_dc, x - inner_r, y - inner_r, x + inner_r, y + inner_r);
+        }
 
-        // Crosshairs
-        let _ = MoveToEx(mem_dc, x - radius - 10, y, None);
-        let _ = LineTo(mem_dc, x + radius + 10, y);
-        let _ = MoveToEx(mem_dc, x, y - radius - 10, None);
-        let _ = LineTo(mem_dc, x, y + radius + 10);
+        // 2. 4-way precision targeting crosshairs
+        let arm = radius + 8;
+        let _ = MoveToEx(mem_dc, x - arm, y, None);
+        let _ = LineTo(mem_dc, x + arm, y);
+        let _ = MoveToEx(mem_dc, x, y - arm, None);
+        let _ = LineTo(mem_dc, x, y + arm);
 
-        // Lock label card
-        let lock_label = format!("🎯 AI DISPATCH: {} [#{} at ({}, {})]", c.action_name, c.target_id, x, y);
-        draw_dark_card(mem_dc, x + radius + 8, y - 10, (lock_label.len() as i32 * 7) + 10, 18, ring_color);
-        draw_text_gdi(mem_dc, x + radius + 12, y - 8, &lock_label, ring_color);
+        // 3. Diagonal reticle corner brackets
+        let box_offset = radius + 4;
+        draw_corner_brackets(
+            mem_dc,
+            x - box_offset,
+            y - box_offset,
+            x + box_offset,
+            y + box_offset,
+            6,
+            pen,
+        );
 
-        SelectObject(mem_dc, old_brush);
         SelectObject(mem_dc, old_pen);
         let _ = DeleteObject(pen.into());
     }
-}
 
-/// 📊 4. Render Minecraft F3 Telemetry HUD (Left & Right Column Panels)
-unsafe fn draw_minecraft_f3_hud(mem_dc: HDC, sw: i32, sh: i32) {
-    let t = OVERLAY_TELEMETRY.lock().unwrap().clone();
-    let nodes_count = OVERLAY_NODES.lock().unwrap().len();
-
-    // ── LEFT COLUMN (Minecraft F3 Engine & GPU Stats) ──
-    let left_w = 420;
-    let left_h = 114;
-    let left_x = 14;
-    let left_y = 14;
-
-    draw_dark_card(mem_dc, left_x, left_y, left_w, left_h, COLORREF(0x0000FF7F));
-
-    let line_fps = format!("VACT 1.0.0 (Direct3D 11.4 / {:.1} fps / 60 FPS Bus)", if t.fps > 0.0 { t.fps } else { 60.0 });
-    draw_text_gdi(mem_dc, left_x + 10, left_y + 6, &line_fps, COLORREF(0x00FFFFFF));
-
-    let line_entities = format!("E: {}/{} (Interactive Hitboxes / Scene Graph)", nodes_count, t.node_count.max(nodes_count));
-    draw_text_gdi(mem_dc, left_x + 10, left_y + 22, &line_entities, COLORREF(0x0000FF7F));
-
-    let gpu_ms = if t.total_us > 0 { t.total_us as f64 / 1000.0 } else { 0.82 };
-    let line_gpu = format!("GPU Pipeline: τ_GPU={:.2}ms (Bilateral: {}µs, CCL: {}µs)", gpu_ms, t.bil_us, t.ccl_us);
-    draw_text_gdi(mem_dc, left_x + 10, left_y + 38, &line_gpu, COLORREF(0x00FFFF00));
-
-    let line_ocr = format!("Hardware OCR: WinRT ({:.1}ms / 0 raster cloud tokens)", t.ocr_us as f64 / 1000.0);
-    draw_text_gdi(mem_dc, left_x + 10, left_y + 54, &line_ocr, COLORREF(0x0000FFA5));
-
-    let line_dag = format!("Spatial DAG: N={} nodes ({}µs assemble, {} mutations)", t.node_count.max(nodes_count), t.sg_us, t.diff_mutations);
-    draw_text_gdi(mem_dc, left_x + 10, left_y + 70, &line_dag, COLORREF(0x00D080FF));
-
-    let line_chunk = format!("Spatial Chunks: 160x160px Matrix ({}x{} Viewport)", sw, sh);
-    draw_text_gdi(mem_dc, left_x + 10, left_y + 86, &line_chunk, COLORREF(0x00A0A0A0));
-
-    // ── RIGHT COLUMN (Minecraft F3 Google Cloud & AI Status) ──
-    let right_w = 400;
-    let right_h = 96;
-    let right_x = sw - right_w - 14;
-    let right_y = 14;
-
-    draw_dark_card(mem_dc, right_x, right_y, right_w, right_h, COLORREF(0x00FFFF00));
-
-    let line_ai = "Google Cloud Vertex AI & Gemini 2.5 Bus";
-    draw_text_gdi(mem_dc, right_x + 10, right_y + 6, line_ai, COLORREF(0x00FFFF00));
-
-    let diff_kb = if t.diff_bytes > 0 { t.diff_bytes as f64 / 1024.0 } else { 1.15 };
-    let line_diff = format!("Vector DAG Stream: Δ={:.2} KB/frame (Zero-Vision)", diff_kb);
-    draw_text_gdi(mem_dc, right_x + 10, right_y + 22, &line_diff, COLORREF(0x0000FF7F));
-
-    let active_title = if !t.active_window.is_empty() { &t.active_window } else { "Desktop" };
-    let line_app = format!("Foreground App: \"{}\"", if active_title.len() > 34 { &active_title[..34] } else { active_title });
-    draw_text_gdi(mem_dc, right_x + 10, right_y + 38, &line_app, COLORREF(0x00FFFFFF));
-
-    let safety = if !t.safety_status.is_empty() { &t.safety_status } else { "🟢 ARMED" };
-    let line_safety = format!("Safety Bus: {} (F12 Emergency Kill-Switch)", safety);
-    draw_text_gdi(mem_dc, right_x + 10, right_y + 54, &line_safety, COLORREF(0x0000FFA5));
-
-    let line_display = format!("Display: {}x{} [WDA_EXCLUDEFROMCAPTURE]", sw, sh);
-    draw_text_gdi(mem_dc, right_x + 10, right_y + 70, &line_display, COLORREF(0x00A0A0A0));
+    SelectObject(mem_dc, old_brush);
 }
 
 /// Native Debug Overlay Controller
@@ -546,6 +506,9 @@ impl DebugOverlay {
         thread::Builder::new()
             .name("vactd-debug-overlay".to_string())
             .spawn(move || unsafe {
+                // Ensure overlay thread is explicitly attached to the interactive desktop (WinSta0\default)
+                crate::capture::attach_interactive_desktop();
+
                 let class_name = w!("VACT_DEBUG_OVERLAY");
                 let wndclass = WNDCLASSW {
                     lpfnWndProc: Some(overlay_wndproc),
@@ -580,13 +543,15 @@ impl DebugOverlay {
                     }
                 };
 
-                // Exclude this overlay from DXGI Desktop Duplication capture
-                let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
-
                 // Set Color Key: 0x000000 (Black) is fully transparent
                 let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_COLORKEY);
                 let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
                 let _ = ShowWindow(hwnd, SW_SHOWNA);
+                // keeps the overlay out of dxgi duplication so it never feeds back into detection
+                let _ = windows::Win32::UI::WindowsAndMessaging::SetWindowDisplayAffinity(
+                    hwnd,
+                    windows::Win32::UI::WindowsAndMessaging::WDA_EXCLUDEFROMCAPTURE,
+                );
 
                 OVERLAY_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
 
@@ -595,10 +560,12 @@ impl DebugOverlay {
                 let mut msg = windows::Win32::UI::WindowsAndMessaging::MSG::default();
                 while r.load(Ordering::SeqCst) {
                     while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                        let _ = TranslateMessage(&msg);
                         DispatchMessageW(&msg);
                     }
 
                     let _ = InvalidateRect(Some(hwnd), None, false);
+                    let _ = UpdateWindow(hwnd);
                     thread::sleep(Duration::from_millis(16));
                 }
 
@@ -652,11 +619,12 @@ impl DebugOverlay {
     /// Differentiates text words so they do not produce boxes over every single word.
     fn collect_interactive_nodes(node: &SceneNode, out: &mut Vec<CleanOverlayNode>, vh: u32) {
         if node.id != 0 {
-            let [x1, y1, x2, y2] = node.bounds;
+            let bnd = node.bounds.map(|v| v.max(0) as u32);
+            let [x1, y1, x2, y2] = bnd;
             let w = x2.saturating_sub(x1);
             let h = y2.saturating_sub(y1);
 
-            let is_taskbar = y1 >= (vh - 65).max(0) || y2 >= (vh - 65).max(0);
+            let is_taskbar = y1 >= vh.saturating_sub(65) || y2 >= vh.saturating_sub(65);
             let is_interactive_type = matches!(
                 node.node_type,
                 NodeType::Button | NodeType::InputField | NodeType::Icon
@@ -670,7 +638,7 @@ impl DebugOverlay {
                 if w >= 16 && h >= 12 {
                     out.push(CleanOverlayNode {
                         id: node.id,
-                        bounds: node.bounds,
+                        bounds: bnd,
                         label: node.label.clone(),
                         node_type: node.node_type.clone(),
                         is_taskbar,
@@ -681,7 +649,7 @@ impl DebugOverlay {
             } else if node.node_type == NodeType::Text && w >= 50 && h >= 10 {
                 out.push(CleanOverlayNode {
                     id: node.id,
-                    bounds: node.bounds,
+                    bounds: bnd,
                     label: node.label.clone(),
                     node_type: NodeType::Text,
                     is_taskbar: false,

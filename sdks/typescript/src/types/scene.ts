@@ -163,7 +163,10 @@ export interface SceneNode {
   readonly phash?: string;
 
   /**
-   * Semantic photometric color name (e.g. "red", "blue", "green", "orange", "yellow", "purple", "cyan", "dark_gray", "white", "black").
+   * Semantic photometric color name. Canonical output set (keep in sync with
+   * `vact-core` ColorInfo and `vact-protocol` docs): "red", "blue", "green",
+   * "orange", "yellow", "purple", "cyan", "magenta", "white", "black",
+   * "dark_gray", "gray", "light_gray".
    */
   readonly color?: string;
 

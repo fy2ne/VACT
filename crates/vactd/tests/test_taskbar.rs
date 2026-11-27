@@ -51,7 +51,7 @@ fn test_taskbar_enrichment_labels_icons() {
     let mut graph = SceneGraph::new(
         1,
         1000,
-        Viewport { width: 1920, height: 1080, scale_factor: 1.0 },
+        Viewport::new(1920, 1080, 1.0),
         Some("Desktop".to_string()),
         root,
     );
@@ -85,7 +85,7 @@ fn test_taskbar_enrichment_with_mock_apps() {
     let mut graph = SceneGraph::new(
         1,
         1000,
-        Viewport { width: 1920, height: 1080, scale_factor: 1.0 },
+        Viewport::new(1920, 1080, 1.0),
         Some("Desktop".to_string()),
         root,
     );

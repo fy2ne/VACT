@@ -2,8 +2,6 @@
  * Common Types for VACT Agent Runner
  */
 
-export type ProviderName = 'gemini' | 'claude' | 'openai' | 'deepseek' | 'ollama';
-
 export interface AgentActionChoice {
   /** The action to execute: CLICK | TYPE | SCROLL | KEY | FOCUS | LEARN | SEARCH | FINISH | WAIT */
   action: 'CLICK' | 'TYPE' | 'SCROLL' | 'KEY' | 'FOCUS' | 'LEARN' | 'SEARCH' | 'FINISH' | 'WAIT';
@@ -25,6 +23,32 @@ export interface AgentActionChoice {
   message?: string;
   /** Reasoning explanation from LLM */
   thought?: string;
+}
+
+const VALID_ACTION_VERBS = [
+  'CLICK',
+  'TYPE',
+  'SCROLL',
+  'KEY',
+  'FOCUS',
+  'LEARN',
+  'SEARCH',
+  'FINISH',
+  'WAIT',
+] as const;
+
+/**
+ * Runtime guard for provider output: cloud models return free-form JSON, so
+ * a missing/garbage `action` must degrade to WAIT instead of flowing into
+ * the dispatcher as an unknown verb.
+ */
+export function isAgentActionChoice(value: unknown): value is AgentActionChoice {
+  if (!value || typeof value !== 'object') return false;
+  const action = (value as Record<string, unknown>)['action'];
+  return (
+    typeof action === 'string' &&
+    (VALID_ACTION_VERBS as readonly string[]).includes(action)
+  );
 }
 
 export interface StepTrace {

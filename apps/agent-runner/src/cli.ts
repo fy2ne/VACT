@@ -2,7 +2,7 @@
 
 /**
  * CineDirector OS / VACT Autonomous Agent CLI
- * Powered 100% by Google Cloud Vertex AI & Google Gemini
+ * Powered by the offline Needle Local engine (needle3) — zero quota, zero tokens.
  */
 
 import * as readline from 'node:readline/promises';
@@ -12,7 +12,7 @@ import * as path from 'node:path';
 import * as dotenv from 'dotenv';
 dotenv.config();
 
-import { getProvider, type GoogleBackendType } from './providers/index.js';
+import { getProvider } from './providers/index.js';
 import { AgentRunner } from './agent.js';
 import type { StepTrace } from './types.js';
 
@@ -34,91 +34,6 @@ function saveToEnvFile(entries: Record<string, string>): void {
   }
 
   fs.writeFileSync(envPath, content.trim() + '\n', 'utf8');
-}
-
-function maskKey(key: string): string {
-  if (key.length <= 8) return '********';
-  return `${key.slice(0, 6)}...${key.slice(-4)}`;
-}
-
-async function ensureCredentials(backend: GoogleBackendType, rl: readline.Interface): Promise<{
-  apiKey?: string;
-  projectId?: string;
-  location?: string;
-}> {
-  if (backend === 'ai-studio') {
-    let key = process.env['GEMINI_API_KEY'] ?? process.env['AI_STUDIO_API_KEY'] ?? process.env['VERTEX_API_KEY'] ?? process.env['GOOGLE_API_KEY'];
-    
-    // Any valid Google API key > 15 chars
-    const isExistingValid = key && key.trim().length > 15;
-
-    if (isExistingValid) {
-      console.log(`  ${c.brightGreen}✓ Using saved Google AI Key from .env:${c.reset} ${c.brightWhite}${maskKey(key!)}${c.reset}`);
-    } else {
-      console.log(`\n${c.brightCyan}┌─── 🔑 GOOGLE AI STUDIO AUTHENTICATION SETUP ────────────────────────┐${c.reset}`);
-      console.log(`${c.brightCyan}│${c.reset} No valid ${c.yellow}GEMINI_API_KEY${c.reset} found.`);
-      console.log(`${c.brightCyan}│${c.reset} Get a key at: ${c.brightGreen}https://aistudio.google.com/app/apikey${c.reset} or Google Cloud Console.`);
-      console.log(`${c.brightCyan}└─────────────────────────────────────────────────────────────────────┘${c.reset}`);
-      
-      while (true) {
-        const inputKey = (await rl.question(`\n${c.brightYellow}Paste your Google AI Key (starts with AQ... or AIza...): ${c.reset}`)).trim();
-        if (!inputKey || inputKey.length < 15) {
-          console.log(`  ${c.red}⚠️ "${inputKey}" is not a valid API key. Please paste the full key.${c.reset}`);
-          continue;
-        }
-        key = inputKey;
-        saveToEnvFile({ GEMINI_API_KEY: key, VERTEX_API_KEY: key, GOOGLE_BACKEND: 'ai-studio' });
-        console.log(`  ${c.brightGreen}✓ Saved GEMINI_API_KEY to .env! It will be remembered automatically next time.${c.reset}\n`);
-        break;
-      }
-    }
-    return { apiKey: key };
-  } else {
-    // Vertex AI
-    let vertexKey = process.env['VERTEX_API_KEY'] ?? process.env['GEMINI_API_KEY'];
-    let projectId = process.env['GOOGLE_CLOUD_PROJECT'] ?? '';
-    let location = process.env['GOOGLE_CLOUD_LOCATION'] ?? 'us-central1';
-
-    const isExistingValid = vertexKey && vertexKey.trim().length > 15;
-
-    if (isExistingValid) {
-      console.log(`  ${c.brightGreen}✓ Using saved Vertex AI Key from .env:${c.reset} ${c.brightWhite}${maskKey(vertexKey!)}${c.reset} ${projectId ? `${c.dim}[Project: ${projectId}]${c.reset}` : ''}`);
-    } else {
-      console.log(`\n${c.brightCyan}┌─── ☁️  GOOGLE CLOUD VERTEX AI AUTHENTICATION SETUP ──────────────────┐${c.reset}`);
-      console.log(`${c.brightCyan}│${c.reset} Vertex AI / Agent Platform credentials not configured.`);
-      console.log(`${c.brightCyan}│${c.reset} You can use an ${c.yellow}Express API Key${c.reset} or a ${c.yellow}Google Cloud Project ID${c.reset}.`);
-      console.log(`${c.brightCyan}└─────────────────────────────────────────────────────────────────────┘${c.reset}`);
-      
-      console.log(`  ${c.brightWhite}[1]${c.reset} 🔑 Vertex AI Express API Key (Recommended - from console.cloud.google.com)`);
-      console.log(`  ${c.brightWhite}[2]${c.reset} 🛡️  Google Cloud Project ID (via gcloud / Application Default Credentials)`);
-      
-      const authChoice = (await rl.question(`\n${c.brightYellow}Select Auth Method [1-2] (default: 1): ${c.reset}`)).trim();
-      
-      if (authChoice === '2') {
-        const inputProj = (await rl.question(`\n${c.brightYellow}Enter your Google Cloud Project ID: ${c.reset}`)).trim();
-        if (!inputProj) throw new Error('Google Cloud Project ID is required.');
-        projectId = inputProj;
-        const inputLoc = (await rl.question(`${c.brightYellow}Enter Location (default: us-central1): ${c.reset}`)).trim() || 'us-central1';
-        location = inputLoc;
-        saveToEnvFile({ GOOGLE_CLOUD_PROJECT: projectId, GOOGLE_CLOUD_LOCATION: location, GOOGLE_BACKEND: 'vertex' });
-      } else {
-        while (true) {
-          const inputKey = (await rl.question(`\n${c.brightYellow}Paste Vertex AI Express API Key (starts with AQ... or AIza...): ${c.reset}`)).trim();
-          if (!inputKey || inputKey.length < 15) {
-            console.log(`  ${c.red}⚠️ "${inputKey}" is not a valid API key. Please paste the full key.${c.reset}`);
-            continue;
-          }
-          vertexKey = inputKey;
-          const inputProj = (await rl.question(`${c.brightYellow}Enter Project ID (optional): ${c.reset}`)).trim();
-          projectId = inputProj;
-          saveToEnvFile({ VERTEX_API_KEY: vertexKey, GEMINI_API_KEY: vertexKey, GOOGLE_CLOUD_PROJECT: projectId, GOOGLE_CLOUD_LOCATION: location, GOOGLE_BACKEND: 'vertex' });
-          console.log(`  ${c.brightGreen}✓ Saved Vertex AI credentials to .env! It will be remembered automatically next time.${c.reset}\n`);
-          break;
-        }
-      }
-    }
-    return { apiKey: vertexKey, projectId, location };
-  }
 }
 
 // ANSI styling helpers (zero external dependencies)
@@ -182,95 +97,9 @@ ${c.bold}${c.brightYellow}OPTIONS:${c.reset}
   ${c.green}-f, --fast${c.reset}                 Fast-start with saved .env credentials & preset mission
   ${c.green}-d, --debug${c.reset}                Print verbose LLM telemetry and raw JSON action payloads
   ${c.green}-m, --mission <prompt>${c.reset}     The task for the autonomous cinema/desktop agent
-  ${c.green}-b, --backend <name>${c.reset}       Google AI Backend: ${c.cyan}ai-studio${c.reset} | ${c.cyan}vertex${c.reset} (Default: ai-studio)
-  ${c.green}    --model <name>${c.reset}         Model: ${c.green}gemini-2.5-flash${c.reset} | ${c.green}gemini-3.7-flash${c.reset} | ${c.yellow}gemini-1.5-pro${c.reset}
-  ${c.green}    --api-key <key>${c.reset}        Google AI Studio Key (or set ${c.dim}GEMINI_API_KEY${c.reset})
-  ${c.green}    --project-id <id>${c.reset}      Google Cloud Project ID (or set ${c.dim}GOOGLE_CLOUD_PROJECT${c.reset})
-  ${c.green}    --location <region>${c.reset}    Google Cloud Region (Default: ${c.dim}us-central1${c.reset})
   ${c.green}    --max-steps <num>${c.reset}      Maximum perception-action steps (Default: 20)
   ${c.green}-h, --help${c.reset}                 Display this help menu
 `);
-}
-
-interface ModelConfig {
-  id: string;
-  name: string;
-  badge: string;
-  quotaColor: string;
-  rpmDesc: string;
-  tpmDesc: string;
-  recommended?: boolean;
-}
-
-const AVAILABLE_MODELS: ModelConfig[] = [
-  // ── Gemini 2.5 Series (State of the Art Stable Workhorse) ──
-  {
-    id: 'gemini-2.5-flash',
-    name: 'Gemini 2.5 Flash',
-    badge: '🟢 RECOMMENDED (STABLE)',
-    quotaColor: c.brightGreen,
-    rpmDesc: '1,000+ RPM / Instant Latency',
-    tpmDesc: '4M TPM / Best Multimodal Vision',
-    recommended: true,
-  },
-  // ── Gemini 3.7 Series (Next-Gen Flagship) ──
-  {
-    id: 'gemini-3.7-flash',
-    name: 'Gemini 3.7 Flash',
-    badge: '🟢 NEXT-GEN FLASH',
-    quotaColor: c.brightGreen,
-    rpmDesc: '1,000+ RPM / Hybrid Reasoning',
-    tpmDesc: 'Ultra Low Latency Spatial Actions',
-  },
-  {
-    id: 'gemini-3.7-pro',
-    name: 'Gemini 3.7 Pro',
-    badge: '🟡 NEXT-GEN PRO',
-    quotaColor: c.brightYellow,
-    rpmDesc: 'High Cognitive Depth / Complex Logic',
-    tpmDesc: 'Autonomous Decision Engine',
-  },
-  {
-    id: 'gemini-2.5-pro',
-    name: 'Gemini 2.5 Pro',
-    badge: '🔴 HEAVY REASONING',
-    quotaColor: c.brightRed,
-    rpmDesc: 'Deep Logic & Complex Code',
-    tpmDesc: 'Maximum Reasoning Accuracy',
-  },
-  // ── Gemini 1.5 Series (High Context Capacity) ──
-  {
-    id: 'gemini-1.5-flash',
-    name: 'Gemini 1.5 Flash',
-    badge: '🟢 HIGH SPEED',
-    quotaColor: c.brightGreen,
-    rpmDesc: '1,000+ RPM / Proven Stability',
-    tpmDesc: '1M Context Window',
-  },
-  {
-    id: 'gemini-1.5-pro',
-    name: 'Gemini 1.5 Pro',
-    badge: '🟡 2M CONTEXT',
-    quotaColor: c.brightYellow,
-    rpmDesc: '50 RPM / Heavy Context',
-    tpmDesc: '2M Massive Context Window',
-  },
-];
-
-async function fetchLiveGoogleModels(apiKey?: string): Promise<string[]> {
-  const key = apiKey ?? process.env['GEMINI_API_KEY'] ?? process.env['VERTEX_API_KEY'] ?? process.env['GOOGLE_API_KEY'];
-  if (!key) return [];
-  try {
-    const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models?key=${key}`);
-    if (!res.ok) return [];
-    const data = await res.json() as { models?: Array<{ name: string; displayName?: string }> };
-    if (!data.models) return [];
-    return data.models
-      .map((m) => m.name.replace(/^models\//, ''))
-      .filter((m) => m.startsWith('gemini'));
-  } catch {
-    return [];
-  }
 }
 
 const CINEMA_PRESETS = [
@@ -293,75 +122,23 @@ const CINEMA_PRESETS = [
 ];
 
 async function runInteractiveWizard(): Promise<{
-  backend: GoogleBackendType;
-  model: string;
   mission: string;
-  apiKey?: string;
-  projectId?: string;
-  location?: string;
 }> {
   const rl = readline.createInterface({ input, output });
 
   try {
     printBanner();
 
-    console.log(`${c.brightCyan}${c.bold}⚡ STEP 1: SELECT GOOGLE CLOUD AI BACKEND${c.reset}`);
-    console.log(`  ${c.brightWhite}[1] ⚡ Google AI Studio${c.reset} ${c.dim}(API Key Authentication - Fastest setup)${c.reset}`);
-    console.log(`  ${c.brightWhite}[2] ☁️  Google Cloud Vertex AI${c.reset} ${c.dim}(Enterprise ADC / Cloud Project)${c.reset}`);
-    
-    const backendChoice = (await rl.question(`\n${c.brightYellow}Select Backend [1-2] (default: 1): ${c.reset}`)).trim();
-    const backend: GoogleBackendType = backendChoice === '2' ? 'vertex' : 'ai-studio';
+    console.log(`\n${c.brightCyan}${c.bold}🌵 NEEDLE LOCAL — offline engine, no API key needed.${c.reset}`);
+    console.log(`  The sidecar starts automatically (or reuse a running one).${c.reset}`);
 
-    // Ensure API credentials are configured and saved to .env
-    const creds = await ensureCredentials(backend, rl);
-
-    console.log(`\n${c.brightCyan}${c.bold}⚡ STEP 2: SELECT GOOGLE GEMINI MODEL & QUOTA PROFILE${c.reset}`);
-    AVAILABLE_MODELS.forEach((m, idx) => {
-      const rec = m.recommended ? ` ${c.brightGreen}${c.bold}[RECOMMENDED]${c.reset}` : '';
-      const num = `[${idx + 1}]`.padEnd(5);
-      console.log(`  ${c.brightWhite}${num}${c.reset} ${c.bold}${m.name.padEnd(28)}${c.reset} ${m.quotaColor}${m.badge.padEnd(26)}${c.reset} ${c.dim}${m.rpmDesc}${c.reset}${rec}`);
-    });
-
-    console.log(`  ${c.brightWhite}[C]${c.reset}   ${c.brightCyan}✍️  Enter Custom / Preview Model (e.g. gemini-3.7-flash, gemini-3.0)${c.reset}`);
-    console.log(`  ${c.brightWhite}[S]${c.reset}   ${c.brightYellow}🌐 Live Scan: Query Google API for all newly active Gemini models${c.reset}`);
-
-    const modelChoice = (await rl.question(`\n${c.brightYellow}Select Model [1-${AVAILABLE_MODELS.length} / C / S] (default: 1 [Gemini 2.5 Flash]): ${c.reset}`)).trim().toUpperCase();
-    let selectedModel = 'gemini-2.5-flash';
-
-    if (modelChoice === 'C') {
-      const customInput = (await rl.question(`\n${c.brightYellow}Enter model identifier (e.g. gemini-3.7-flash): ${c.reset}`)).trim();
-      selectedModel = customInput || 'gemini-3.7-flash';
-      console.log(`  ${c.brightGreen}✓ Selected Custom Model: ${selectedModel}${c.reset}`);
-    } else if (modelChoice === 'S') {
-      console.log(`  ${c.dim}Scanning Google AI Studio API for active models...${c.reset}`);
-      const liveModels = await fetchLiveGoogleModels(creds.apiKey);
-      if (liveModels.length > 0) {
-        console.log(`\n${c.brightGreen}${c.bold}Found ${liveModels.length} Active Google Gemini Models:${c.reset}`);
-        liveModels.forEach((lm, idx) => {
-          console.log(`    [L${idx + 1}] ${c.cyan}${lm}${c.reset}`);
-        });
-        const liveChoice = (await rl.question(`\n${c.brightYellow}Select live model [L1-L${liveModels.length}]: ${c.reset}`)).trim();
-        const lIdx = parseInt(liveChoice.replace(/^[lL]/, ''), 10) - 1;
-        if (lIdx >= 0 && lIdx < liveModels.length) {
-          selectedModel = liveModels[lIdx];
-        }
-      } else {
-        console.log(`  ${c.yellow}No extra live models returned. Using default.${c.reset}`);
-      }
-    } else if (modelChoice) {
-      const modelIdx = parseInt(modelChoice, 10) - 1;
-      if (modelIdx >= 0 && modelIdx < AVAILABLE_MODELS.length) {
-        selectedModel = AVAILABLE_MODELS[modelIdx].id;
-      }
-    }
-
-    console.log(`\n${c.brightCyan}${c.bold}⚡ STEP 3: SELECT CINEMA MISSION OR TYPE CUSTOM PROMPT${c.reset}`);
+    console.log(`\n${c.brightCyan}${c.bold}⚡ SELECT MISSION OR TYPE CUSTOM PROMPT${c.reset}`);
     CINEMA_PRESETS.forEach((p, idx) => {
       console.log(`  ${c.brightWhite}[${idx + 1}]${c.reset} ${p.title}`);
     });
     console.log(`  ${c.brightWhite}[${CINEMA_PRESETS.length + 1}] ✍️  Custom Mission (Type your own prompt)${c.reset}`);
 
-    const presetChoice = (await rl.question(`\n${c.brightYellow}Select Mission [1-${CINEMA_PRESETS.length + 1}] (default: 1 [Parallel Search & Import]): ${c.reset}`)).trim();
+    const presetChoice = (await rl.question(`\n${c.brightYellow}Select Mission [1-${CINEMA_PRESETS.length + 1}] (default: 1 [Calculator & Notepad]): ${c.reset}`)).trim();
     let mission = '';
 
     if (!presetChoice) {
@@ -378,14 +155,7 @@ async function runInteractiveWizard(): Promise<{
       }
     }
 
-    return {
-      backend,
-      model: selectedModel,
-      mission,
-      apiKey: creds.apiKey,
-      projectId: creds.projectId,
-      location: creds.location,
-    };
+    return { mission };
   } finally {
     rl.close();
   }
@@ -417,59 +187,42 @@ async function main() {
   }
 
   let mission = getArg(['-m', '--mission']);
-  let backend = (
-    getArg(['-b', '--backend', '-p', '--provider']) ??
-    process.env['GOOGLE_BACKEND'] ??
-    'ai-studio'
-  ) as GoogleBackendType;
 
-  let model =
-    getArg(['--model']) ??
-    process.env['GEMINI_MODEL'] ??
-    process.env['DEFAULT_MODEL'] ??
-    'gemini-2.5-flash';
-
-  let projectId = getArg(['--project-id']) ?? process.env['GOOGLE_CLOUD_PROJECT'];
-  let location = getArg(['--location']) ?? process.env['GOOGLE_CLOUD_LOCATION'] ?? 'us-central1';
-  let apiKey = getArg(['--api-key']) ?? process.env['GEMINI_API_KEY'] ?? process.env['GOOGLE_API_KEY'];
+  // A NaN/zero/negative step budget would silently run zero steps and then
+  // print "MISSION COMPLETE" — reject it loudly instead.
   const maxSteps = parseInt(getArg(['--max-steps']) ?? '20', 10);
+  if (!Number.isFinite(maxSteps) || maxSteps < 1 || maxSteps > 200) {
+    console.error(`\n${c.red}${c.bold}❌ Invalid --max-steps value: "${getArg(['--max-steps'])}".${c.reset} Expected an integer between 1 and 200.\n`);
+    process.exit(1);
+  }
 
   const isFast = args.includes('--fast') || args.includes('-f');
   if (isFast && !mission) {
     mission = CINEMA_PRESETS[0].prompt;
-    console.log(`\n${c.brightGreen}⚡ [FAST START] Booting immediately with saved credentials & default mission...${c.reset}`);
+    console.log(`\n${c.brightGreen}⚡ [FAST START] Booting immediately with default mission...${c.reset}`);
   }
 
   // If no mission is provided on the command line and not in fast mode, launch interactive wizard
   if (!mission) {
     const wizard = await runInteractiveWizard();
     mission = wizard.mission;
-    backend = wizard.backend;
-    model = wizard.model;
-    if (wizard.apiKey) apiKey = wizard.apiKey;
-    if (wizard.projectId) projectId = wizard.projectId;
-    if (wizard.location) location = wizard.location;
   }
 
   let provider;
   try {
-    provider = getProvider(backend, model, apiKey, projectId, location);
+    provider = getProvider('needle');
   } catch (err) {
     printBanner();
-    console.error(`\n${c.red}${c.bold}❌ GOOGLE CLOUD INITIALIZATION ERROR:${c.reset} ${(err as Error).message}\n`);
+    console.error(`\n${c.red}${c.bold}❌ PROVIDER INITIALIZATION ERROR:${c.reset} ${(err as Error).message}\n`);
     process.exit(1);
   }
 
   printBanner();
 
-  const gcpProject = provider.name.includes('Vertex')
-    ? (provider as any).projectId || 'Application Default Credentials (ADC)'
-    : 'Google AI Studio Endpoint';
-
   // System Configuration Card
   console.log(`${c.brightCyan}┌─── ${c.bold}SYSTEM CORE TELEMETRY${c.reset}${c.brightCyan} ─────────────────────────────────────────────────────────────┐${c.reset}`);
   console.log(`${c.brightCyan}│${c.reset}  ${c.bold}🤖 AI Engine:${c.reset}       ${c.brightWhite}${provider.name}${c.reset} ${c.dim}(${provider.model})${c.reset}`);
-  console.log(`${c.brightCyan}│${c.reset}  ${c.bold}☁️  GCP Project:${c.reset}     ${c.green}${gcpProject}${c.reset} ${c.dim}[Region: ${location}]${c.reset}`);
+  console.log(`${c.brightCyan}│${c.reset}  ${c.bold}🌵 Backend:${c.reset}         ${c.green}Local Needle Engine (offline, zero quota)${c.reset}`);
   console.log(`${c.brightCyan}│${c.reset}  ${c.bold}🛰️  Sub-Pixel Bus:${c.reset}   ${c.brightYellow}VACT 60 FPS GPU Differential Vector DAG${c.reset}`);
   console.log(`${c.brightCyan}│${c.reset}  ${c.bold}🛡️  Vision Overhead:${c.reset} ${c.brightGreen}$0.00 (Zero raster frame tokens — 100% Vector I/O)${c.reset}`);
   console.log(`${c.brightCyan}│${c.reset}  ${c.bold}🎯 Max Steps:${c.reset}       ${c.cyan}${maxSteps} steps${c.reset}`);
@@ -494,7 +247,7 @@ async function main() {
       console.log(`${c.brightBlue}┌── [ STEP ${stepPad}/${maxPad} ] ──────────────────────────────────────── ⏱️  ${latencyStr} ──┐${c.reset}`);
 
       if (trace.thought) {
-        console.log(`${c.brightBlue}│${c.reset} ${c.brightYellow}🧠 [GEMINI REASONING]:${c.reset}`);
+        console.log(`${c.brightBlue}│${c.reset} ${c.brightYellow}🧠 [NEEDLE REASONING]:${c.reset}`);
         console.log(`${c.brightBlue}│${c.reset}    ${c.italic}"${trace.thought}"${c.reset}`);
         console.log(`${c.brightBlue}│${c.reset}`);
       }
@@ -539,7 +292,7 @@ async function main() {
           break;
         case 'FINISH':
           actionBadge = `${c.bgGreen}${c.black}${c.bold} [MISSION FINISH] ${c.reset}`;
-          actionDetail = `${action.message ?? 'Mission completed by Gemini'}`;
+          actionDetail = `${action.message ?? 'Mission completed by Needle'}`;
           break;
       }
 
@@ -578,9 +331,9 @@ async function main() {
     console.log(`${c.brightGreen}║${c.reset}  ${c.bold}⏱️  Total Duration:${c.reset}        ${c.brightWhite}${durationSec}s${c.reset}`);
     console.log(`${c.brightGreen}║${c.reset}  ${c.bold}📊 Total Steps:${c.reset}           ${c.cyan}${result.steps.length} / ${maxSteps}${c.reset}`);
     console.log(`${c.brightGreen}║${c.reset}  ${c.bold}⚡ Avg Step Latency:${c.reset}      ${c.brightYellow}${avgStepMs}ms${c.reset}`);
-    console.log(`${c.brightGreen}║${c.reset}  ${c.bold}🧠 Total Gemini Tokens:${c.reset}   ${c.brightMagenta}${result.totalTokensUsed}${c.reset}`);
+    console.log(`${c.brightGreen}║${c.reset}  ${c.bold}🧠 Total API Tokens (local, always 0):${c.reset}   ${c.brightMagenta}${result.totalTokensUsed}${c.reset}`);
     console.log(`${c.brightGreen}║${c.reset}  ${c.bold}💰 Vision Overhead Saved:${c.reset} ${c.brightGreen}100% ($0.00 via Zero-Screenshot Vector DAG)${c.reset}`);
-    console.log(`${c.brightGreen}║${c.reset}  ${c.bold}☁️  Cloud Architecture:${c.reset}   ${c.green}Google Cloud Vertex AI Enterprise${c.reset}`);
+    console.log(`${c.brightGreen}║${c.reset}  ${c.bold}🌵 Local Architecture:${c.reset}   ${c.green}Needle Local Engine (offline, no rate limits)${c.reset}`);
     if (result.logPath) {
       const rel = path.relative(process.cwd(), result.logPath).replace(/\\/g, '/');
       console.log(`${c.brightGreen}║${c.reset}  ${c.bold}📁 Telemetry Log:${c.reset}        ${c.brightCyan}${rel}${c.reset}`);

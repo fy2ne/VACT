@@ -166,11 +166,11 @@ export function formatSceneForLLM(graph: SceneGraph): string {
       const bounds = `[x:${x1}, y:${y1}, w:${w}, h:${h}] center=(${cx},${cy})`;
       const focus = node.focused ? ' [FOCUSED]' : '';
       const interact = node.interactable ? ' [CLICKABLE]' : '';
-      const col = (node as any).color && (node as any).color !== 'gray' && (node as any).color !== 'light_gray'
-        ? ` [color: ${(node as any).color} (${(node as any).color_hex ?? ''})]`
+      const col = node.color && node.color !== 'gray' && node.color !== 'light_gray'
+        ? ` [color: ${node.color} (${node.color_hex ?? ''})]`
         : '';
-      const src = (node as any).source ? ` [src: ${(node as any).source}]` : '';
-      const cls = (node as any).class_name ? ` [class: ${(node as any).class_name}]` : '';
+      const src = node.source ? ` [src: ${node.source}]` : '';
+      const cls = node.class_name ? ` [class: ${node.class_name}]` : '';
       const indent = '  '.repeat(Math.min(depth, 2));
 
       const line = `${indent}• [ID: #${node.id}] ${node.type}${labelStr}${val}${col}${interact}${focus}${src}${cls}${annotation} bounds=${bounds}`;
@@ -246,13 +246,96 @@ export function formatSceneForLLM(graph: SceneGraph): string {
 }
 
 /**
+ * Compact scene serializer for the 121M Needle engine.
+ *
+ * The full `formatSceneForLLM` output for a real desktop is 377+ nodes /
+ * 40–75 KB — far beyond what a 121M model with a small context window can use.
+ * It produces garbage reasoning and 100s+ turn times. This formatter keeps
+ * only what the 5 needle tools can act on: taskbar elements and interactive
+ * controls (buttons, inputs, icons), capped at 25 nodes, with no geometry.
+ * Target: ~1–2 KB per scene.
+ */
+export function formatSceneForNeedle(graph: SceneGraph): string {
+  const MAX_NODES = 25;
+  const vw = Math.max(100, graph.viewport.width);
+  const vh = Math.max(100, graph.viewport.height);
+  const lines: string[] = [];
+  let count = 0;
+
+  function walk(node: SceneNode, depth: number) {
+    if (count >= MAX_NODES) return;
+    if (node.id === 0) {
+      for (const child of node.children ?? []) walk(child, depth + 1);
+      return;
+    }
+
+    const [x1, y1, x2, y2] = node.bounds;
+    const w = Math.max(0, x2 - x1);
+    const h = Math.max(0, y2 - y1);
+
+    // Skip full-screen backdrop containers
+    if (w >= vw && h >= vh) {
+      for (const child of node.children ?? []) walk(child, depth + 1);
+      return;
+    }
+
+    const isTaskbar = y1 >= vh - 60 || y2 >= vh - 60;
+    const isInteractive =
+      node.interactable === true ||
+      node.type === 'BUTTON' ||
+      node.type === 'INPUT_FIELD' ||
+      node.type === 'ICON';
+
+    // Only keep what the needle tools can act on
+    if (!isTaskbar && !isInteractive) {
+      for (const child of node.children ?? []) walk(child, depth + 1);
+      return;
+    }
+
+    // Skip console noise
+    if (isConsoleNoise(node.label)) {
+      for (const child of node.children ?? []) walk(child, depth + 1);
+      return;
+    }
+
+    const label = node.label ? ` "${node.label}"` : '';
+    const val = node.value !== undefined ? ` (value: "${node.value}")` : '';
+    const focus = node.focused ? ' [FOCUSED]' : '';
+    const interact = node.interactable ? ' [CLICKABLE]' : '';
+    const col = node.color && node.color !== 'gray' && node.color !== 'light_gray'
+      ? ` [color: ${node.color}]`
+      : '';
+    const indent = '  '.repeat(Math.min(depth, 2));
+    lines.push(`${indent}• [ID: #${node.id}] ${node.type}${label}${val}${col}${interact}${focus}`);
+    count++;
+
+    if (count >= 20) return;
+    for (const child of node.children ?? []) walk(child, depth + 1);
+  }
+
+  walk(graph.root, 0);
+
+  return [
+    `=== DESKTOP STATE ===`,
+    `Active Window: "${graph.active_window ?? 'Desktop'}"`,
+    `INTERACTIVE CONTROLS:`,
+    lines.length > 0 ? lines.join('\n') : '(none detected)',
+  ].join('\n');
+}
+
+/**
  * Format the user prompt combining the user's mission, current UI state, and action history.
+ *
+ * `sceneFormatter` defaults to the full cloud-model scene; the needle backend
+ * passes `formatSceneForNeedle` to keep the query inside the small model's
+ * context window.
  */
 export function buildUserPrompt(
   mission: string,
   sceneGraph: SceneGraph,
   history: string[],
-  retrievedAssets?: string[]
+  retrievedAssets?: string[],
+  sceneFormatter: (graph: SceneGraph) => string = formatSceneForLLM
 ): string {
   const sections: string[] = [`MISSION: "${mission}"`];
 
@@ -266,12 +349,12 @@ export function buildUserPrompt(
   }
 
   sections.push(``);
-  sections.push(formatSceneForLLM(sceneGraph));
+  sections.push(sceneFormatter(sceneGraph));
   sections.push(``);
   sections.push(`=== RECENT ACTION HISTORY ===`);
   sections.push(history.length > 0 ? history.slice(-6).join('\n') : '(None yet - this is Step 1)');
   sections.push(``);
-  sections.push(`What is your next action to progress the mission? Return JSON.`);
+  sections.push(`Next action to progress the mission:`);
 
   return sections.join('\n');
 }

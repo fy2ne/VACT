@@ -35,6 +35,16 @@ export interface NodePatch {
   readonly interactable?: boolean;
   /** New disabled flag, if changed. */
   readonly disabled?: boolean;
+  /** New source provenance, if changed. */
+  readonly source?: string;
+  /** New window/control class name, if changed. */
+  readonly class_name?: string;
+  /** New perceptual hash, if changed. */
+  readonly phash?: string;
+  /** New semantic photometric color name, if changed. */
+  readonly color?: string;
+  /** New primary hex code, if changed. */
+  readonly color_hex?: string;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

@@ -205,11 +205,18 @@ impl OcrEngine {
                                 if let (Ok(w_text), Ok(rect)) = (w.Text(), w.BoundingRect()) {
                                     let word_str = w_text.to_string_lossy();
                                     if !word_str.trim().is_empty() {
-                                        // Offset local crop coordinates by source_box top-left
-                                        let wx = source_box.x + (rect.X.max(0.0) as u32);
-                                        let wy = source_box.y + (rect.Y.max(0.0) as u32);
-                                        let ww = (rect.Width.max(1.0) as u32).min(source_box.width);
-                                        let wh = (rect.Height.max(1.0) as u32).min(source_box.height);
+                                        // Offset local crop coordinates by source_box top-left.
+                                        // Words outside the crop are skipped instead of
+                                        // emitting boxes that overflow its edge.
+                                        let lx = rect.X.max(0.0) as u32;
+                                        let ly = rect.Y.max(0.0) as u32;
+                                        if lx >= source_box.width || ly >= source_box.height {
+                                            continue;
+                                        }
+                                        let wx = source_box.x + lx;
+                                        let wy = source_box.y + ly;
+                                        let ww = (rect.Width.max(1.0) as u32).min(source_box.width - lx).max(1);
+                                        let wh = (rect.Height.max(1.0) as u32).min(source_box.height - ly).max(1);
 
                                         let word_box = BoundingBox::new(next_word_id, wx, wy, ww, wh);
                                         next_word_id += 1;
@@ -253,15 +260,38 @@ impl OcrEngine {
         }
 
         let t_prep_start = Instant::now();
-        let writer = DataWriter::new()?;
-        writer.WriteBytes(frame_bgra)?;
-        let buffer = writer.DetachBuffer()?;
+        let scale = if frame_w > 2600 || frame_h > 2600 { 2u32 } else { 1u32 };
+        let (buffer, ocr_w, ocr_h) = if scale > 1 {
+            let dw = frame_w / scale;
+            let dh = frame_h / scale;
+            let mut downsampled = Vec::with_capacity((dw * dh * 4) as usize);
+            for y in 0..dh {
+                let sy = y * scale;
+                let row_offset = (sy * frame_w * 4) as usize;
+                for x in 0..dw {
+                    let sx = x * scale;
+                    let p = row_offset + (sx * 4) as usize;
+                    if p + 4 <= frame_bgra.len() {
+                        downsampled.extend_from_slice(&frame_bgra[p..p + 4]);
+                    } else {
+                        downsampled.extend_from_slice(&[0, 0, 0, 255]);
+                    }
+                }
+            }
+            let writer = DataWriter::new()?;
+            writer.WriteBytes(&downsampled)?;
+            (writer.DetachBuffer()?, dw, dh)
+        } else {
+            let writer = DataWriter::new()?;
+            writer.WriteBytes(frame_bgra)?;
+            (writer.DetachBuffer()?, frame_w, frame_h)
+        };
 
         let bitmap = SoftwareBitmap::CreateCopyFromBuffer(
             &buffer,
             BitmapPixelFormat::Bgra8,
-            frame_w as i32,
-            frame_h as i32,
+            ocr_w as i32,
+            ocr_h as i32,
         )?;
         let prep_us = t_prep_start.elapsed().as_micros() as u64;
 
@@ -317,10 +347,13 @@ impl OcrEngine {
                                 let w_str = w_text.to_string_lossy();
                                 let w_trimmed = w_str.trim();
                                 if !w_trimmed.is_empty() {
-                                    let wx = rect.X.max(0.0) as u32;
-                                    let wy = rect.Y.max(0.0) as u32;
-                                    let ww = (rect.Width.max(1.0) as u32).min(frame_w.saturating_sub(wx));
-                                    let wh = (rect.Height.max(1.0) as u32).min(frame_h.saturating_sub(wy));
+                                    let wx = ((rect.X.max(0.0) as u32) * scale).min(frame_w);
+                                    let wy = ((rect.Y.max(0.0) as u32) * scale).min(frame_h);
+                                    if wx >= frame_w || wy >= frame_h {
+                                        continue;
+                                    }
+                                    let ww = (((rect.Width.max(1.0) as u32) * scale).min(frame_w - wx)).max(1);
+                                    let wh = (((rect.Height.max(1.0) as u32) * scale).min(frame_h - wy)).max(1);
 
                                     min_x = min_x.min(wx);
                                     min_y = min_y.min(wy);
@@ -408,22 +441,34 @@ impl OcrEngine {
         boxes: &[BoundingBox],
         max_candidates: usize,
     ) -> (Vec<TextRegion>, OcrTimings) {
+        // The candidate budget applies to BOTH paths: the fast path performs
+        // spatial association against every box it is given, so an unbounded
+        // box list would silently defeat the latency budget here too.
+        // (Owned copy: BoundingBox is Copy, and both downstream paths take
+        // plain slices/references.)
+        let candidates: Vec<BoundingBox> = self
+            .filter_candidate_boxes(boxes, frame_w, frame_h, max_candidates)
+            .into_iter()
+            .copied()
+            .collect();
+
         // Fast path: use single-pass full frame recognition
-        if let Ok((regions, timings)) = self.recognize_full_frame(frame_bgra, frame_w, frame_h, boxes) {
+        if let Ok((regions, timings)) =
+            self.recognize_full_frame(frame_bgra, frame_w, frame_h, &candidates)
+        {
             return (regions, timings);
         }
 
         let t_start = Instant::now();
         let mut timings = OcrTimings::default();
 
-        let candidates = self.filter_candidate_boxes(boxes, frame_w, frame_h, max_candidates);
         timings.candidate_count = candidates.len();
 
         let mut text_regions = Vec::new();
         let mut total_crop_us = 0u64;
         let mut total_ocr_us = 0u64;
 
-        for bbox in candidates {
+        for bbox in &candidates {
             let t_crop_start = Instant::now();
             let crop_opt = Self::crop_bgra(frame_bgra, frame_w, frame_h, bbox);
             total_crop_us += t_crop_start.elapsed().as_micros() as u64;

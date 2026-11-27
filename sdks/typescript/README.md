@@ -17,11 +17,14 @@
 | Feature | Anthropic Computer Use | Microsoft OmniParser | OS Accessibility (UIA) | **VACT (`vact-sdk`)** |
 | :--- | :--- | :--- | :--- | :--- |
 | **Perception Method** | Full-frame Screenshot | YOLO + Florence-2 VLM | OS COM Tree Traversal | **GPU Compute Shaders + Micro-Tensors** |
-| **End-to-End Latency** | 4,000ms – 8,000ms | 150ms – 500ms | 500ms – 2,000ms | **10ms – 25ms** |
+| **End-to-End Latency** | 4,000ms – 8,000ms | 150ms – 500ms | 500ms – 2,000ms | **≈5ms – 25ms (daemon-local)*** |
 | **Payload Size** | ~2,000KB (PNG) | ~100KB (JSON) | ~500KB (XML) | **< 2KB (Temporal Vector Delta)** |
 | **Vision Token Cost** | ~$0.05 / step | ~$0.005 / step | $0.00 | **$0.00 (Zero Vision Tokens)** |
-| **Figma / Canvas / WebGL** | Slow, partial accuracy | Medium accuracy | **100% Blind (0% coverage)** | **100% Full Geometric Perception** |
+| **Figma / Canvas / WebGL** | Slow, partial accuracy | Medium accuracy | **100% Blind (0% coverage)** | **Full Geometric Perception (no screenshots)** |
 | **Architecture** | Stateless Polling | Stateless API | Polling / Events | **Continuous 60 FPS State Machine** |
+
+\* VACT column = daemon-local perception-to-dispatch on a discrete GPU;
+cloud LLM reasoning time per step is not included.
 
 ---
 
@@ -169,10 +172,10 @@ export const clickTool = new DynamicStructuredTool({
 │  │   Framing Codec (4-byte LE length prefix + JSON) │  │
 │  └────────────────────────┬─────────────────────────┘  │
 └───────────────────────────┼────────────────────────────┘
-                            │ Named Pipe (\\.\pipe\VACT)
+                             │ TCP 127.0.0.1:4242 → Named Pipe (\\.\pipe\VACT)
 ┌───────────────────────────▼────────────────────────────┐
 │                    `vactd` Rust Daemon                 │
-│  (GPU Shaders ➔ Watershed CCL ➔ DirectML OCR ➔ I/O)    │
+ │  (GPU Shaders ➔ CCL Vectorizer ➔ WinRT OCR ➔ I/O)      │
 └────────────────────────────────────────────────────────┘
 ```
 
@@ -180,7 +183,7 @@ export const clickTool = new DynamicStructuredTool({
 
 ## 🧪 Testing & Verification
 
-The SDK includes a comprehensive test suite with 100% mock transport coverage:
+The SDK includes a vitest suite (framing, queries, state merge, client dispatch) with an optional coverage report:
 
 ```bash
 npm test

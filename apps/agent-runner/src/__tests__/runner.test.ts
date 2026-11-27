@@ -1,9 +1,9 @@
 /**
- * Unit Tests for AgentRunner & Google Provider Factory
+ * Unit Tests for AgentRunner & Provider Factory
  */
 
 import { describe, it, expect } from 'vitest';
-import { formatSceneForLLM, buildUserPrompt } from '../prompt.js';
+import { formatSceneForLLM, formatSceneForNeedle, buildUserPrompt } from '../prompt.js';
 import { getProvider } from '../providers/index.js';
 import type { SceneGraph } from 'vact-sdk';
 
@@ -46,6 +46,39 @@ describe('Prompt & Scene Serialization', () => {
     expect(formatted).toContain('[ID: #14] INPUT_FIELD "Camera Focal Length"');
     expect(formatted).toContain('[ID: #18] BUTTON "Render Frame"');
     expect(formatted).toContain('[FOCUSED]');
+  });
+
+  it('needle scene formatter is compact and keeps only actionable nodes', () => {
+    // 40 nodes: 20 interactive + 20 inert containers. Needle must show a
+    // small subset (capped, no geometry) — the full scene is 40-75KB on a
+    // real desktop and blows the 121M model's context.
+    const children = Array.from({ length: 40 }, (_, i) => ({
+      id: i + 1,
+      type: i < 20 ? 'BUTTON' : 'CONTAINER',
+      bounds: [10 + i * 20, 100, 30 + i * 20, 130] as [number, number, number, number],
+      label: i < 20 ? `Btn ${i}` : undefined,
+      interactable: i < 20 ? true : undefined,
+    }));
+    const graph: SceneGraph = {
+      protocol: 'VACT/1.0',
+      seq: 7,
+      timestamp_us: 1000,
+      active_window: 'Discord',
+      viewport: { width: 1920, height: 1080, scale_factor: 1.0 },
+      root: { id: 0, type: 'CONTAINER', bounds: [0, 0, 1920, 1080], children },
+    };
+
+    const full = formatSceneForLLM(graph);
+    const needle = formatSceneForNeedle(graph);
+
+    expect(needle.length).toBeLessThan(2048);
+    expect(needle.length).toBeLessThan(full.length);
+    expect(needle).toContain('[ID: #1] BUTTON "Btn 0"');
+    expect(needle).not.toContain('CONTAINER');
+    expect(needle).not.toContain('bounds=');
+    // buildUserPrompt accepts the needle formatter
+    const prompt = buildUserPrompt('m', graph, [], undefined, formatSceneForNeedle);
+    expect(prompt).toContain('INTERACTIVE CONTROLS');
   });
 
   it('correctly formats bounds as [x1, y1, w, h] and annotates taskbar apps', () => {
@@ -99,24 +132,12 @@ describe('Prompt & Scene Serialization', () => {
   });
 });
 
-describe('Google Provider Factory', () => {
-  it('instantiates Gemini provider (Google AI Studio) with default model', () => {
-    const p = getProvider('ai-studio', 'gemini-2.5-flash', 'dummy_key');
-    expect(p.name).toContain('Google AI Studio');
-    expect(p.model).toBe('gemini-2.5-flash');
-  });
-
-  it('instantiates Google Cloud Vertex AI provider with project and region', () => {
-    const p = getProvider('vertex', 'gemini-2.5-pro', undefined, 'test-gcp-project', 'us-central1');
-    expect(p.name).toBe('Google Cloud Vertex AI');
-    expect(p.model).toBe('gemini-2.5-pro');
-    expect((p as any).projectId).toBe('test-gcp-project');
-    expect((p as any).location).toBe('us-central1');
-  });
-
-  it('throws error for non-Google providers (claude, openai, ollama)', () => {
-    expect(() => getProvider('claude' as any)).toThrow(/exclusively built on Google Cloud AI/);
-    expect(() => getProvider('openai' as any)).toThrow(/exclusively built on Google Cloud AI/);
-    expect(() => getProvider('ollama' as any)).toThrow(/exclusively built on Google Cloud AI/);
+describe('Provider Factory', () => {
+  it('instantiates the offline Needle Local backend without credentials', () => {
+    const p = getProvider('needle');
+    expect(p.name).toBe('Needle Local');
+    expect(p.model).toBe('needle3');
+    const alias = getProvider('local');
+    expect(alias.name).toBe('Needle Local');
   });
 });
